@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Blocks commits that would publish personal settings or break the app.
+# Enable once per clone: git config core.hooksPath hooks
+set -euo pipefail
+staged=$(git diff --cached --name-only --diff-filter=ACM)
+[[ -z "$staged" ]] && exit 0
+
+if grep -E '^personal/' <<<"$staged"; then
+    echo "pre-commit: personal/ must stay out of git (see personal_config.py)" >&2
+    exit 1
+fi
+if grep -E '\.(env|pem|key)$|(^|/)\.env' <<<"$staged"; then
+    echo "pre-commit: refusing to commit what looks like a secret file" >&2
+    exit 1
+fi
+if git diff --cached -U0 | grep -E '^\+' | grep -E -q 'sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY'; then
+    echo "pre-commit: the diff contains something that looks like a key or token" >&2
+    exit 1
+fi
+py=$(grep -E '\.py$|^(meetrec|cc-sessions|mic-autopause)$' <<<"$staged" || true)
+if [[ -n "$py" ]]; then
+    # compile to /tmp so no __pycache__ lands in the tree
+    while read -r f; do
+        python3 -c "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')" "$f" \
+            || { echo "pre-commit: $f does not compile" >&2; exit 1; }
+    done <<<"$py"
+fi

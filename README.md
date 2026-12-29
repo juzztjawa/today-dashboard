@@ -58,6 +58,9 @@ its example, so the app runs either way:
 cp -r personal.example personal   # then edit
 ```
 
+The `hooks/pre-commit` hook blocks commits that would publish `personal/`, a key or token, or code that
+doesn't compile. Enable it once per clone with `git config core.hooksPath hooks`.
+
 ## Setup
 
 Requirements: Linux, Python ≥ 3.11, [uv](https://docs.astral.sh/uv/),

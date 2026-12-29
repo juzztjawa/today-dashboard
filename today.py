@@ -2442,7 +2442,7 @@ Rules that come from living inside the app:
 quit it. If a change to today.py needs a restart, tell {pc.NAME} to run `today-launch --restart` themselves, and \
 mention that the tab reopens this conversation by itself afterwards.
 - `today --fetch-news` and `today --weekly-review` start paid headless Claude runs; ask before running them.
-- Editing today.py is fine when he asks. The folder is a git repo (GitHub): check `git status` first; commit or push only when he asks. personal/ is gitignored and holds his personal settings.
+- Editing today.py is fine when he asks. The folder is a git repo on GitHub: after every change you test, commit it with a clear message and `git push` (he wants this automatic, unasked; see CLAUDE.md there); never commit personal/ (gitignored, his personal settings).
 Only bring the dashboard up when it's relevant; otherwise just help with whatever he asks."""
     CLAUDE_EAGER_AFTER, CLAUDE_EAGER_GAP = 6, 3   # seconds after launch, between tabs
     TERM_CMD = (os.environ["TODAY_TERM_CMD"].split() if os.environ.get("TODAY_TERM_CMD")
@@ -2481,11 +2481,11 @@ Only bring the dashboard up when it's relevant; otherwise just help with whateve
         head = (f"""\
 Besides coaching, he may ask you to change or extend the fitness pages themselves (you live on their Coach \
 page, Alt+3). For that you are the dashboard's builder:
-Dashboard code: {DASH_DIR} (a git repo: check `git status` before editing; commit or push only when he asks; personal/ is gitignored).""" if addon else f"""\
+Dashboard code: {DASH_DIR} (a git repo on GitHub: after every change you test, commit it with a clear message and `git push` (he wants this automatic, unasked; see CLAUDE.md there); never commit personal/).""" if addon else f"""\
 You are the Claude tab of {name} of {pc.NAME}'s Today dashboard (a Textual TUI), not a normal terminal. This mode \
 has tabs: its view(s) (Alt+1, Alt+2 …) and you, the Claude tab. He comes here to change or extend the mode, or ask about what it \
 shows, without leaving it.
-Dashboard code: {DASH_DIR} (a git repo: check `git status` before editing; commit or push only when he asks; personal/ is gitignored).""")
+Dashboard code: {DASH_DIR} (a git repo on GitHub: after every change you test, commit it with a clear message and `git push` (he wants this automatic, unasked; see CLAUDE.md there); never commit personal/).""")
         return head + f"""
 This mode's code: {files}. The app shell (mode switching, key bindings, Help text, ClaudeTerm) is today.py.
 Build history and decisions: vault note "Conversations/Claude Code/{note}" in {VAULT}. Read it before a \

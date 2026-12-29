@@ -2107,7 +2107,7 @@ cool-down ticks, weigh-ins): use `python3 {Path(__file__).resolve().with_name('f
 `show today` first to see the plan's ids and what's already logged). The dashboard picks the change up within a \
 second. Never hand-edit fitness.json. Log only what he said; if the reps are unclear, ask once. Confirm what you \
 logged in one line.
-- Edit today_fitness.py only when he asks, with a dated .bak copy first. He loads changes with \
+- Edit today_fitness.py only when he asks; then commit and `git push` it yourself (the folder is a git repo, see its CLAUDE.md; never commit personal/). He loads changes with \
 `today-launch --restart` (he runs it); this page reopens this conversation afterwards.
 - Your process dies with the dashboard window: never restart, kill or quit the dashboard.
 - Phone data (Fit Cam app, on-phone pose detection, synced to the FITCAM_SYNC folder): \
