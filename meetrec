@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""meetrec: record meetings (and speech practice) and transcribe them locally.
+
+Meeting mode records two channels into one FLAC: left = your mic (Me), right = what the
+speaker plays (Them, the default sink's monitor). Transcribing each channel on its own gives
+Me / Them labels without a diarization model. Practice mode records the mic alone and
+scores it (words per minute, filler words, pauses).
+
+The mic is shared, not taken: PipeWire gives the same source to every app, so Meet / Teams /
+Claude Code /voice keep working while this records.
+
+Stop = ffmpeg gets SIGINT (clean FLAC), then transcription runs in the background as a
+systemd user unit (meetrec-tx-*, low CPU/IO priority; not 'idle' IO, which starves on a busy HDD) with faster-whisper on the CPU
+(meetrec_transcribe.py). The result is a note in the Obsidian vault and a desktop notification.
+
+Usage:
+  meetrec start [--practice] [--title TEXT]   start recording (meeting by default)
+  meetrec stop                                stop and queue transcription
+  meetrec toggle [--practice]                 start or stop (hotkey / Waybar click)
+  meetrec dictate                             start / stop a dictation (SUPER+Z; mic only, no note). Streamed:
+                                              meetrec_dictd.py loads Whisper while you talk, transcribes at
+                                              pauses, stays warm 5 min (journalctl --user -u meetrec-dictd)
+  meetrec last [--wait SECS]                  the latest dictation's text (stops it if still recording,
+                                              waits for the transcript); Claude Code's /transcript runs it
+  meetrec status [--json]                     what is recording right now
+  meetrec list [--json]                       past recordings, newest first
+  meetrec transcribe FILE                     (re)run transcription for a recording
+  meetrec devices [--json]                    speakers, mics, Bluetooth
+  meetrec set-speaker NAME | set-mic NAME     set the system default (Claude /voice follows it)
+  meetrec bt MAC [connect|disconnect]         connect / disconnect a paired Bluetooth device
+  meetrec waybar                              one JSON line for a Waybar custom module
+
+Files:
+  ~/.local/share/today/recordings/   YYYY-MM-DD--HHMMSS-{meeting,practice}.flac + .json (metadata)
+  $XDG_RUNTIME_DIR/meetrec/          state.json, live level files, ffmpeg log (tmpfs)
+  vault Personal/Speech/Meetings/    meeting transcripts
+  vault Personal/Speech/Practice/    practice notes;  Personal/Speech/practice-scores.jsonl = scores
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TRANSCRIBER = HERE / "meetrec_transcribe.py"
+DICTD = HERE / "meetrec_dictd.py"   # streaming dictation daemon (model stays warm IDLE s after use)
+DATA = Path.home() / ".local/share/today/recordings"
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "meetrec"
+STATE = RUN / "state.json"
+LOG = RUN / "ffmpeg.log"
+PCM = RUN / "dictate.pcm"           # raw live copy of a dictation's mic, followed by meetrec_dictd.py
+DICTD_SOCK = RUN / "dictd.sock"
+LEVEL = {1: RUN / "level1.txt", 2: RUN / "level2.txt"}
+RATE = 16000   # what Whisper wants; FLAC at 16 kHz is ~1 MB/min for two channels
+
+
+# ---------------------------------------------------------------- helpers
+def _run(*cmd: str, timeout: float = 10) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def notify(title: str, body: str = "", urgency: str = "normal") -> None:
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "meetrec", "-u", urgency, title, body],
+                       capture_output=True, check=False)
+
+
+def meta_path(audio: Path) -> Path:
+    return audio.with_suffix(".json")
+
+
+def read_meta(audio: Path) -> dict:
+    try:
+        return json.loads(meta_path(audio).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_meta(audio: Path, meta: dict) -> None:
+    p = meta_path(audio)
+    tmp = p.with_suffix(f".json.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(meta, indent=1))
+    tmp.replace(p)
+
+
+def fmt_dur(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+# ---------------------------------------------------------------- devices
+def _pactl_json(what: str) -> list[dict]:
+    try:
+        return json.loads(_run("pactl", "-f", "json", "list", what) or "[]")
+    except ValueError:
+        return []
+
+
+def _mac(node: dict) -> str | None:
+    p = node.get("properties", {})
+    return p.get("api.bluez5.address") or None
+
+
+def devices() -> dict:
+    """Speakers (sinks), mics (sources without monitors) and the current defaults."""
+    dsink = _run("pactl", "get-default-sink").strip()
+    dsrc = _run("pactl", "get-default-source").strip()
+    sinks = [{"name": s["name"], "desc": s.get("description") or s["name"], "default": s["name"] == dsink,
+              "bluetooth": s["name"].startswith("bluez"), "mac": _mac(s), "state": s.get("state", "")}
+             for s in _pactl_json("sinks")]
+    sink_macs = {s["mac"]: s for s in sinks if s["mac"]}
+    default_sink_mac = next((s["mac"] for s in sinks if s["default"]), None)
+    mics = []
+    for s in _pactl_json("sources"):
+        if s["name"].endswith(".monitor") or s.get("properties", {}).get("device.class") == "monitor":
+            continue
+        mac = _mac(s)
+        mics.append({"name": s["name"], "desc": s.get("description") or s["name"], "default": s["name"] == dsrc,
+                     "bluetooth": s["name"].startswith("bluez"), "mac": mac, "state": s.get("state", ""),
+                     # Opening a Bluetooth mic switches that device to call quality (HFP). Harmless for
+                     # earbuds when the speaker plays; bad when it is the speaker you are listening on.
+                     "is_output_device": bool(mac and mac == default_sink_mac),
+                     "has_output": bool(mac and mac in sink_macs)})
+    return {"sinks": sinks, "mics": mics, "default_sink": dsink, "default_source": dsrc}
+
+
+def set_default(kind: str, name: str) -> bool:
+    cmd = "set-default-sink" if kind == "sink" else "set-default-source"
+    return subprocess.run(["pactl", cmd, name], capture_output=True).returncode == 0
+
+
+def bt_devices() -> list[dict]:
+    """Paired devices with three states: connected with audio (a PipeWire sink exists),
+    connected without audio (link up, profiles rejected: the half-connected case), disconnected."""
+    def parse(out: str) -> dict[str, str]:
+        res = {}
+        for line in out.splitlines():
+            m = re.match(r"Device ([0-9A-F:]{17}) (.*)", line.strip())
+            if m:
+                res[m.group(1)] = m.group(2)
+        return res
+    paired = parse(_run("bluetoothctl", "devices", "Paired"))
+    conn = parse(_run("bluetoothctl", "devices", "Connected"))
+    trusted = parse(_run("bluetoothctl", "devices", "Trusted"))
+    audio = {_mac(s) for s in _pactl_json("sinks") + _pactl_json("sources") if _mac(s)}
+    rows = [{"mac": m, "name": n, "connected": m in conn, "audio": m in audio, "trusted": m in trusted}
+            for m, n in paired.items()]
+    return sorted(rows, key=lambda r: (not r["connected"], r["name"].lower()))
+
+
+def bt_powered() -> bool:
+    return "Powered: yes" in _run("bluetoothctl", "show")
+
+
+# bluez error → what to do about it
+BT_ERRORS = [
+    ("page-timeout", "not reachable. Is it out of the case, switched on, and not busy with your phone?"),
+    ("profile-unavailable", "it answered but refused audio. It is probably connected to another device (phone?); "
+                            "disconnect it there and retry."),
+    ("InProgress", "a connection attempt is already running. Wait 5 s and retry."),
+    ("AlreadyConnected", "already connected."),
+    ("NotReady", "Bluetooth is off."),
+    ("AuthenticationFailed", "pairing keys don't match any more. Remove and re-pair it (bluetoothctl remove MAC, pair)."),
+    ("AuthenticationRejected", "the device rejected pairing. Put it in pairing mode and re-pair."),
+    ("not available", "not known to bluez (not paired, or out of range)."),
+    ("without agent", "bluez refused its audio because it was not trusted (now trusted, so retry)."),
+    ("Access denied", "bluez refused its audio because it was not trusted (now trusted, so retry)."),
+]
+
+
+def _explain(text: str) -> str | None:
+    for key, msg in BT_ERRORS:
+        if key.lower() in text.lower():
+            return msg
+    return None
+
+
+def _bt_log(mac: str, since: str = "-40s") -> str:
+    """Last bluetoothd complaint about this device (or a general auth one) from the journal."""
+    out = _run("journalctl", "-b", "-u", "bluetooth", "--since", since, "-o", "cat", "--no-pager")
+    hits = [l for l in out.splitlines() if (mac in l or "agent" in l or "Rejected" in l or "denied" in l)
+            and ("rror" in l or "denied" in l or "rejected" in l.lower() or "agent" in l or "fail" in l.lower())]
+    return hits[-1].strip() if hits else ""
+
+
+def bt_toggle(mac: str, want: str | None = None) -> tuple[bool, str]:
+    """want = 'connect' | 'disconnect' | None (decide from the device's state). Connect trusts the
+    device first (no agent runs, so an untrusted device's audio profiles get rejected), reconnects a
+    half-connected device, and waits for its audio node. Returns (ok, message a human can act on)."""
+    d = next((x for x in bt_devices() if x["mac"] == mac), None)
+    if d is None:
+        return False, "not paired. Pair it once: bluetoothctl → scan on → pair MAC → trust MAC."
+    if want is None:
+        want = "disconnect" if d["connected"] and d["audio"] else "connect"
+    if want == "disconnect":
+        out = _run("bluetoothctl", "disconnect", mac, timeout=15)
+        ok = "successful" in out.lower() or not any(x["mac"] == mac and x["connected"] for x in bt_devices())
+        return ok, "disconnected" if ok else f"disconnect failed: {_explain(out) or out.strip()[-160:]}"
+
+    if not bt_powered():
+        _run("bluetoothctl", "power", "on")
+        time.sleep(1)
+        if not bt_powered():
+            return False, "Bluetooth adapter is off and would not turn on (rfkill / airplane mode?)."
+    if not d["trusted"]:
+        _run("bluetoothctl", "trust", mac)
+    if d["connected"] and not d["audio"]:   # half-connected: link up, audio refused → start clean
+        _run("bluetoothctl", "disconnect", mac, timeout=15)
+        time.sleep(1.5)
+    if not (d["connected"] and d["audio"]):
+        out = _run("bluetoothctl", "connect", mac, timeout=25)
+        if "successful" not in out.lower():
+            last = [l for l in out.strip().splitlines() if l.strip()][-1:] or ["no answer (timeout)"]
+            why = _explain(out) or _explain(_bt_log(mac)) or last[0].strip()
+            return False, f"connect failed: {why}"
+    for _ in range(20):   # the link is up; wait for PipeWire to create its speaker / mic
+        if any(x["mac"] == mac and x["audio"] for x in bt_devices()):
+            return True, "connected · audio ready" + ("" if d["trusted"] else " (now trusted: reconnects by itself)")
+        time.sleep(0.5)
+    log = _bt_log(mac)
+    return False, ("connected, but no audio device appeared. " + (_explain(log) or log or
+                   "Press Enter again to reconnect, or check `journalctl -u bluetooth`."))
+
+
+# ---------------------------------------------------------------- recording
+def _alive(pid: int, out: str) -> bool:
+    try:
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"ffmpeg" in cmd and out.encode() in cmd
+
+
+def _state() -> dict | None:
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _level(ch: int) -> float | None:
+    """Last RMS level (dBFS) ffmpeg wrote for channel ch, or None."""
+    try:
+        with LEVEL[ch].open("rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 300))
+            tail = f.read().decode(errors="ignore")
+    except OSError:
+        return None
+    vals = re.findall(r"RMS_level=(-?[\d.]+|-inf)", tail)
+    if not vals:
+        return None
+    return -120.0 if vals[-1] == "-inf" else float(vals[-1])
+
+
+def start(practice: bool = False, title: str = "", drill: dict | None = None, dictate: bool = False) -> dict:
+    """drill: a speech_drills card; it rides along in the metadata (mode stays practice).
+    dictate: mic only like practice, but transcribed to plain text (clipboard + /transcript), no note."""
+    practice = practice or drill is not None
+    st = status()
+    if st["recording"]:
+        raise RuntimeError(f"already recording ({st['mode']}, {fmt_dur(st['elapsed'])})")
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg not found")
+    RUN.mkdir(parents=True, exist_ok=True)
+    DATA.mkdir(parents=True, exist_ok=True)
+    for f in LEVEL.values():
+        f.unlink(missing_ok=True)
+    dev = devices()
+    mic, sink = dev["default_source"], dev["default_sink"]
+    if not mic:
+        raise RuntimeError("no default mic")
+    mode = "dictate" if dictate else "practice" if practice else "meeting"
+    mono = mode != "meeting"
+    now = datetime.now()
+    out = DATA / f"{now:%Y-%m-%d--%H%M%S}-{mode}.flac"
+    meter = "asetnsamples=n=8000,astats=metadata=1:reset=1"   # one level reading per 0.5 s
+    fmt = f"aformat=sample_fmts=s16:sample_rates={RATE}:channel_layouts=mono"
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+           "-f", "pulse", "-name", "meetrec", "-i", mic]
+    extra: list[str] = []
+    if mono:
+        raw = mode == "dictate"
+        graph = (f"[0:a]{fmt},asplit={3 if raw else 2}[out][m]{'[raw]' if raw else ''};"
+                 f"[m]{meter},ametadata=mode=print:direct=1:key=lavfi.astats.1.RMS_level:file={LEVEL[1]},anullsink")
+        if raw:
+            PCM.unlink(missing_ok=True)
+            extra = ["-map", "[raw]", "-c:a", "pcm_s16le", "-f", "s16le", "-flush_packets", "1", str(PCM)]
+    else:
+        if not sink:
+            raise RuntimeError("no default speaker")
+        cmd += ["-f", "pulse", "-name", "meetrec", "-i", f"{sink}.monitor"]
+        graph = (f"[0:a]{fmt}[me];[1:a]{fmt}[them];[me][them]amerge=inputs=2,asplit=2[out][m];"
+                 f"[m]{meter},ametadata=mode=print:direct=1:key=lavfi.astats.1.RMS_level:file={LEVEL[1]},"
+                 f"ametadata=mode=print:direct=1:key=lavfi.astats.2.RMS_level:file={LEVEL[2]},anullsink")
+    cmd += ["-filter_complex", graph, "-map", "[out]", "-c:a", "flac", str(out), *extra]
+    with LOG.open("w") as log:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                                start_new_session=True)   # survives the dashboard / Waybar closing
+    time.sleep(0.8)
+    if proc.poll() is not None:
+        err = LOG.read_text().strip()[-400:]
+        out.unlink(missing_ok=True)
+        raise RuntimeError(f"ffmpeg exited: {err or proc.returncode}")
+    name = lambda lst, n: next((d["desc"] for d in lst if d["name"] == n), n)
+    meta = {"mode": mode, "title": title.strip(), "file": str(out), "start": now.timestamp(),
+            "mic": mic, "mic_desc": name(dev["mics"], mic),
+            "speaker": None if mono else sink, "speaker_desc": None if mono else name(dev["sinks"], sink),
+            "status": "recording"}
+    if drill:
+        meta["drill"] = drill
+        meta["title"] = meta["title"] or f"Drill · {drill['title']}"
+    write_meta(out, meta)
+    STATE.write_text(json.dumps({"pid": proc.pid, "file": str(out), "mode": mode, "start": meta["start"],
+                                 "mic_desc": meta["mic_desc"], "speaker_desc": meta["speaker_desc"]} |
+                                ({"pcm": str(PCM)} if mode == "dictate" else {})))
+    if mode == "dictate":
+        ensure_dictd()
+    return meta
+
+
+# ---------------------------------------------------------------- dictation daemon
+def _dictd(msg: dict, timeout: float = 2.0) -> dict | None:
+    import socket
+    try:
+        with socket.socket(socket.AF_UNIX) as c:
+            c.settimeout(timeout)
+            c.connect(str(DICTD_SOCK))
+            c.sendall((json.dumps(msg) + "\n").encode())
+            return json.loads(c.makefile().readline() or "null")
+    except (OSError, ValueError):
+        return None
+
+
+def _unit_env() -> dict:
+    env = {k: os.environ[k] for k in ("MEETREC_VAULT", "MEETREC_MODEL", "MEETREC_CPU_MODEL", "MEETREC_DEVICE",
+                                      "MEETREC_GRADE_MODEL", "MEETREC_CLAUDE", "MEETREC_NO_GRADE",
+                                      "MEETREC_DICTD_IDLE") if k in os.environ}
+    env.setdefault("MEETREC_CLAUDE", shutil.which("claude") or str(Path.home() / ".local/bin/claude"))
+    return env
+
+
+def ensure_dictd() -> None:
+    """Start the streaming daemon if it isn't up: it loads + warms the model while he talks."""
+    if _dictd({"cmd": "ping"}, 0.3):
+        return
+    uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+    if shutil.which("systemd-run"):   # 'already exists' = it is starting up: fine
+        subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--unit=meetrec-dictd",
+                        *(f"--setenv={k}={v}" for k, v in _unit_env().items()),
+                        uv, "run", "--quiet", "--script", str(DICTD)], capture_output=True, text=True)
+    else:
+        subprocess.Popen([uv, "run", "--quiet", "--script", str(DICTD)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def _dictd_starting() -> bool:
+    r = _run("systemctl", "--user", "is-active", "meetrec-dictd.service").strip()
+    return r in ("active", "activating")
+
+
+def _finish(st: dict, crashed: bool = False) -> dict:
+    """Close a recording whose ffmpeg has exited: metadata, cleanup, queue transcription."""
+    out = Path(st["file"])
+    STATE.unlink(missing_ok=True)
+    for f in LEVEL.values():
+        f.unlink(missing_ok=True)
+    meta = read_meta(out) or {"file": str(out), "mode": st.get("mode", "meeting"), "start": st["start"]}
+    meta["end"] = time.time()
+    dur = _run("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(out)).strip()
+    try:
+        meta["duration"] = float(dur)
+    except ValueError:
+        meta["duration"] = meta["end"] - meta["start"]
+    if crashed:
+        meta["note_err"] = "recording stopped by itself (device gone?): " + (LOG.read_text().strip()[-200:]
+                                                                          if LOG.exists() else "")
+    if not out.exists() or out.stat().st_size < 2000 or meta["duration"] < 1.5:
+        meta["status"] = "empty"
+        write_meta(out, meta)
+        if meta.get("mode") == "dictate":
+            _dictd({"cmd": "cancel", "file": str(out)}, 0.5)
+            PCM.unlink(missing_ok=True)
+        return meta
+    if meta.get("mode") == "dictate" and not crashed:
+        meta["status"] = "transcribing"
+        write_meta(out, meta)
+        end = {"cmd": "end", "file": str(out), "pcm": str(PCM), "duration": meta["duration"]}
+        for _ in range(16):   # the daemon may still be importing (≈ 4 s) if he stopped very quickly
+            if _dictd(end):
+                meta["streamed"] = True
+                write_meta(out, meta)
+                return meta
+            if not _dictd_starting():
+                break
+            time.sleep(0.5)
+        PCM.unlink(missing_ok=True)   # no daemon: one-shot transcription of the FLAC
+    meta["status"] = "queued"
+    write_meta(out, meta)
+    queue_transcription(out)
+    return meta
+
+
+def stop() -> dict:
+    st = _state()
+    if not st:
+        raise RuntimeError("not recording")
+    pid = st["pid"]
+    if _alive(pid, st["file"]):
+        os.kill(pid, signal.SIGINT)   # ffmpeg finishes the FLAC header on SIGINT
+        for _ in range(80):
+            if not _alive(pid, st["file"]):
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    return _finish(st)
+
+
+def queue_transcription(audio: Path, grade_only: bool = False) -> None:
+    """Transcribe (and, for a drill, grade with a background Claude) in a low-priority user unit.
+    grade_only: skip Whisper, just grade again."""
+    uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+    cmd = [uv, "run", "--quiet", "--script", str(TRANSCRIBER), str(audio)] + (["--grade"] if grade_only else [])
+    env = _unit_env()
+    unit = ("meetrec-gr-" if grade_only else "meetrec-tx-") + re.sub(r"[^A-Za-z0-9]", "-", audio.stem)
+    if shutil.which("systemd-run"):
+        r = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}",
+                            "-p", "Nice=10", "-p", "IOSchedulingClass=best-effort", "-p", "IOSchedulingPriority=7",
+                            *(f"--setenv={k}={v}" for k, v in env.items()), *cmd],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CLAUDE_CODE_"))}
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, env={**base, **env})
+
+
+def status() -> dict:
+    st = _state()
+    if not st:
+        return {"recording": False}
+    if not _alive(st["pid"], st["file"]):   # ffmpeg died (device vanished): close it properly
+        meta = _finish(st, crashed=True)
+        notify("Recording stopped by itself", meta.get("note_err", ""), "critical")
+        return {"recording": False}
+    return {"recording": True, "mode": st["mode"], "file": st["file"], "elapsed": time.time() - st["start"],
+            "mic_desc": st.get("mic_desc"), "speaker_desc": st.get("speaker_desc"),
+            "level_me": _level(1), "level_them": _level(2) if st["mode"] == "meeting" else None}
+
+
+def toggle(practice: bool = False) -> str:
+    if status()["recording"]:
+        m = stop()
+        msg = f"Stopped ({fmt_dur(m.get('duration', 0))}). " + \
+            ("Transcribing in the background." if m["status"] == "queued" else "Too short, not transcribed.")
+        notify("● Recording stopped", msg)
+        return msg
+    m = start(practice)
+    what = "Practice" if practice else "Meeting"
+    notify(f"● {what} recording started", f"Mic: {m['mic_desc']}" +
+           (f"\nSpeaker: {m['speaker_desc']}" if m["speaker_desc"] else ""))
+    return f"recording {m['mode']} → {m['file']}"
+
+
+def dictate() -> str:
+    """SUPER+Z: start / stop a dictation. Never stops a meeting or practice recording."""
+    st = status()
+    if st["recording"] and st["mode"] != "dictate":
+        notify("Dictation not started", f"A {st['mode']} recording is running ({fmt_dur(st['elapsed'])}).", "critical")
+        return f"busy: {st['mode']} recording"
+    if st["recording"]:
+        m = stop()
+        if m["status"] not in ("queued", "transcribing"):
+            notify("● Dictation stopped", "Too short, nothing to transcribe.")
+            return "too short"
+        notify("● Dictation stopped", f"{fmt_dur(m.get('duration', 0))} · transcribing… (/transcript in Claude Code)")
+        return f"stopped → {m['file']}"
+    m = start(dictate=True)
+    notify("● Dictating…", f"Mic: {m['mic_desc']}\nSUPER+Z again to stop")
+    return f"dictating → {m['file']}"
+
+
+def last_dictation(wait: float = 100) -> tuple[int, str]:
+    """The newest dictation's text. Stops it first if it is still recording; waits for the transcript."""
+    st = status()
+    if st["recording"] and st["mode"] == "dictate":
+        stop()
+    rows = [r for r in recordings(200) if r.get("mode") == "dictate"]
+    if not rows:
+        return 1, "No dictation yet: press SUPER+Z, speak, press SUPER+Z again."
+    p = Path(rows[0]["file"])
+    end = time.time() + wait
+    while True:
+        m = read_meta(p)
+        s = m.get("status")
+        if s == "done":
+            when = datetime.fromtimestamp(m["start"])
+            age = time.time() - m.get("end", m["start"])
+            sc = m.get("score") or {}
+            parts = [f"dictation {when:%Y-%m-%d %H:%M}", fmt_dur(m.get("duration", 0))] + \
+                    ([f"{fmt_dur(age)} ago"] if age > 120 else []) + \
+                    ([f"{sc['wpm_speaking']} wpm speaking", f"{sc['fillers_per_min']} fillers/min",
+                      f"{sc['long_pauses']} pauses ≥1.5 s"] if sc else []) + \
+                    [f"ready {m['transcribed_in']:g} s after stop" if m.get("transcribed_in") is not None else "",
+                     f"stats + raw text (with fillers): {meta_path(p)}"]
+            return 0, "[" + " · ".join(x for x in parts if x) + "]\n" + (m.get("text") or "(no speech found)")
+        if s in ("empty", "error"):
+            return 1, f"Latest dictation ({p.name}) has no transcript: {m.get('error') or 'too short / silent'}"
+        if time.time() > end:
+            return 1, f"Still transcribing {p.name} ({s}); run /transcript again in a moment."
+        time.sleep(0.5)
+
+
+def recordings(limit: int = 50) -> list[dict]:
+    if not DATA.exists():
+        return []
+    rows = []
+    for j in sorted(DATA.glob("*.json"), reverse=True)[:limit]:
+        try:
+            m = json.loads(j.read_text())
+        except (OSError, ValueError):
+            continue
+        m.setdefault("file", str(j.with_suffix(".flac")))
+        rows.append(m)
+    return rows
+
+
+def waybar() -> dict:
+    st = status()
+    busy = [r for r in recordings(10) if r.get("status") in ("queued", "transcribing")]
+    if st["recording"]:
+        icon = "🎙" if st["mode"] == "practice" else "●"
+        return {"text": f"{icon} {fmt_dur(st['elapsed'])}", "class": "recording",
+                "tooltip": f"Recording {st['mode']}\nMic: {st['mic_desc']}" +
+                           (f"\nSpeaker: {st['speaker_desc']}" if st.get("speaker_desc") else "") +
+                           "\nClick to stop"}
+    if busy:
+        p = busy[0].get("progress")
+        return {"text": "⏳" + (f" {int(p * 100)}%" if p else ""), "class": "transcribing",
+                "tooltip": f"Transcribing {len(busy)} recording(s)"}
+    return {"text": "", "class": "idle"}
+
+
+# ---------------------------------------------------------------- CLI
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    js = "--json" in rest
+    try:
+        if cmd == "start":
+            title = rest[rest.index("--title") + 1] if "--title" in rest else ""
+            m = start("--practice" in rest, title)
+            print(f"recording {m['mode']} → {m['file']}\n  mic: {m['mic_desc']}" +
+                  (f"\n  speaker: {m['speaker_desc']}" if m["speaker_desc"] else ""))
+        elif cmd == "stop":
+            m = stop()
+            print(f"stopped: {fmt_dur(m.get('duration', 0))}, {m['status']} → {m['file']}")
+        elif cmd == "toggle":
+            print(toggle("--practice" in rest))
+        elif cmd == "dictate":
+            print(dictate())
+        elif cmd == "last":
+            code, text = last_dictation(float(rest[rest.index("--wait") + 1]) if "--wait" in rest else 100)
+            print(text)
+            return code
+        elif cmd == "status":
+            st = status()
+            print(json.dumps(st) if js else (f"● {st['mode']} {fmt_dur(st['elapsed'])}  mic={st['mic_desc']}"
+                                             if st["recording"] else "idle"))
+        elif cmd == "list":
+            rows = recordings()
+            if js:
+                print(json.dumps(rows))
+            for r in [] if js else rows:
+                print(f"{datetime.fromtimestamp(r['start']):%Y-%m-%d %H:%M}  {r['mode']:8} "
+                      f"{fmt_dur(r.get('duration', 0)):>8}  {r.get('status', '?'):12} {r.get('note', '')}")
+        elif cmd == "transcribe":
+            p = Path(rest[0]).expanduser().resolve()
+            m = read_meta(p)
+            m["status"] = "queued"
+            m.pop("error", None)
+            write_meta(p, m)
+            queue_transcription(p)
+            print(f"queued {p}")
+        elif cmd == "grade":
+            p = Path(rest[0]).expanduser().resolve()
+            m = read_meta(p)
+            if not m.get("drill") or not m.get("note"):
+                print("not a transcribed drill")
+                return 1
+            m["grade_status"] = "queued"
+            write_meta(p, m)
+            queue_transcription(p, grade_only=True)
+            print(f"grading queued {p}")
+        elif cmd == "devices":
+            d = devices()
+            d["bluetooth"] = bt_devices()
+            if js:
+                print(json.dumps(d))
+            else:
+                for kind in ("sinks", "mics"):
+                    print("Speakers:" if kind == "sinks" else "Mics:")
+                    for x in d[kind]:
+                        print(f"  {'●' if x['default'] else ' '} {x['desc']}  [{x['name']}]")
+                print("Bluetooth:")
+                for b in d["bluetooth"]:
+                    mark = "●" if b["audio"] else "◐" if b["connected"] else "○"
+                    print(f"  {mark} {b['name']}  [{b['mac']}]" + ("  (connected, no audio)" if b["connected"] and not b["audio"] else ""))
+        elif cmd in ("set-speaker", "set-mic"):
+            ok = set_default("sink" if cmd == "set-speaker" else "source", rest[0])
+            print("ok" if ok else "failed")
+            return 0 if ok else 1
+        elif cmd == "bt":
+            ok, msg = bt_toggle(rest[0], rest[1] if len(rest) > 1 else None)
+            print(msg)
+            return 0 if ok else 1
+        elif cmd == "waybar":
+            print(json.dumps(waybar()))
+        else:
+            print(f"unknown command: {cmd}\n\n{__doc__}", file=sys.stderr)
+            return 2
+    except (RuntimeError, IndexError) as e:
+        print(f"meetrec: {e}", file=sys.stderr)
+        if cmd in ("toggle", "dictate"):
+            notify("meetrec failed", str(e), "critical")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

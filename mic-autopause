@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""mic-autopause: pause Spotify while any app is recording from a mic, resume after.
+
+Listens to `pactl subscribe` for source-output (capture stream) changes. When the first
+real mic capture appears and Spotify is Playing, it pauses Spotify. When the last capture
+closes, it resumes, but only if this script was what paused it (a manual pause stays).
+
+Ignored: captures of *.monitor sources (system-audio recorders), corked streams, and
+pavucontrol's peak meters. Env: MIC_AUTOPAUSE_PLAYER (default spotify),
+MIC_AUTOPAUSE_RESUME_DELAY seconds (default 0.4, coalesces a stream reopening).
+Run as systemd user service mic-autopause.service.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+PLAYER = os.environ.get("MIC_AUTOPAUSE_PLAYER", "spotify")
+RESUME_DELAY = float(os.environ.get("MIC_AUTOPAUSE_RESUME_DELAY", "0.4"))
+IGNORE_APPS = ("pavucontrol", "peak detect")
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def run(*args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return ""
+
+
+def source_names():
+    out = run("pactl", "-f", "json", "list", "short", "sources")
+    try:
+        return {str(s["index"]): s["name"] for s in json.loads(out)}
+    except Exception:
+        return {}
+
+
+def mic_captures():
+    """Return descriptions of active capture streams reading from a real (non-monitor) source."""
+    out = run("pactl", "-f", "json", "list", "source-outputs")
+    try:
+        streams = json.loads(out) if out else []
+    except Exception:
+        return []
+    names = source_names()
+    active = []
+    for s in streams:
+        props = s.get("properties", {})
+        src = names.get(str(s.get("source")), "")
+        app = (props.get("application.name") or props.get("application.process.binary") or "?")
+        ident = " ".join(str(props.get(k, "")) for k in
+                         ("application.name", "application.id", "media.name")).lower()
+        if src.endswith(".monitor") or s.get("corked"):
+            continue
+        if any(x in ident for x in IGNORE_APPS):
+            continue
+        active.append(f"{app} <- {src}")
+    return active
+
+
+def player_status():
+    return run("playerctl", "-p", PLAYER, "status")
+
+
+class AutoPause:
+    def __init__(self):
+        self.paused_by_us = False
+        self.lock = threading.Lock()
+        self.timer = None
+
+    def evaluate(self):
+        with self.lock:
+            caps = mic_captures()
+            if caps:
+                if self.timer:
+                    self.timer.cancel()
+                    self.timer = None
+                if not self.paused_by_us and player_status() == "Playing":
+                    run("playerctl", "-p", PLAYER, "pause")
+                    self.paused_by_us = True
+                    log(f"mic open ({'; '.join(caps)}) -> paused {PLAYER}")
+            elif self.paused_by_us and not self.timer:
+                self.timer = threading.Timer(RESUME_DELAY, self.resume)
+                self.timer.daemon = True
+                self.timer.start()
+
+    def resume(self):
+        with self.lock:
+            self.timer = None
+            if mic_captures():
+                return
+            if self.paused_by_us and player_status() == "Paused":
+                run("playerctl", "-p", PLAYER, "play")
+                log(f"mic closed -> resumed {PLAYER}")
+            self.paused_by_us = False
+
+
+def main():
+    ap = AutoPause()
+    log(f"watching mic captures, player={PLAYER}, resume_delay={RESUME_DELAY}s")
+    ap.evaluate()
+    while True:
+        proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
+        for line in proc.stdout:
+            if "source-output" in line:
+                ap.evaluate()
+        proc.wait()
+        log("pactl subscribe exited; restarting in 2s")
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

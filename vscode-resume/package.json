@@ -1,0 +1,11 @@
+{
+  "name": "today-resume",
+  "displayName": "Today: resume Claude sessions",
+  "description": "Opens a terminal running `claude --resume <id>` when the Today dashboard (F3) asks this window to.",
+  "version": "0.0.1",
+  "publisher": "jawahar",
+  "license": "UNLICENSED",
+  "engines": { "vscode": "^1.80.0" },
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js"
+}

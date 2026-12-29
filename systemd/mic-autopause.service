@@ -1,0 +1,12 @@
+[Unit]
+Description=Pause Spotify while a mic is recording, resume after
+After=pipewire-pulse.service
+Wants=pipewire-pulse.service
+
+[Service]
+ExecStart=%h/.local/bin/mic-autopause
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Snapshot Claude Code sessions every 20s
+[Timer]
+OnBootSec=20
+OnUnitActiveSec=20
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

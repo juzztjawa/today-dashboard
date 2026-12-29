@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Open the Today dashboard in an Alacritty window and send a notification.
+# Called from Hyprland autostart (--boot), hypridle after resume, and SUPER+T.
+#   today-launch            focus the open dashboard, or open one
+#   today-launch --restart  close the open dashboard and open a fresh one (picks up code changes)
+#   today-launch --window career|fit|sess|aud|fin
+#                           focus or open a side window locked to one mode (Alt+Shift+F1–F5); its Claude
+#                           tab takes that mode's conversation over from the main window (see today.py owner_file)
+# An open dashboard is focused, not replaced, because its Claude tab runs a live Claude Code
+# session that would die with the window (e.g. on every lid open).
+set -u
+
+CLASS=today-dashboard
+TODAY="$HOME/.local/bin/today"
+
+if [[ "${1:-}" == "--window" ]]; then
+    mode="${2:-}"
+    case "$mode" in
+        career) name=Career ;; fit) name=Fitness ;; sess) name=Sessions ;; aud) name=Audio ;; fin) name=Finance ;;
+        *) echo "usage: today-launch --window career|fit|sess|aud|fin" >&2; exit 2 ;;
+    esac
+    wcls="today-$mode"
+    if hyprctl clients -j 2>/dev/null | jq -e --arg c "$wcls" 'any(.[]; .class == $c)' >/dev/null; then
+        hyprctl dispatch "hl.dsp.focus({ window = \"class:^($wcls)\$\" })" >/dev/null 2>&1
+    else
+        setsid -f alacritty --class "$wcls" --title "Today · $name" -e "$TODAY" --window "$mode" >/dev/null 2>&1
+    fi
+    exit 0
+fi
+
+# At login, give dunst a moment to start before notifying.
+[[ "${1:-}" == "--boot" ]] && sleep 3
+
+old_pid=$(hyprctl clients -j 2>/dev/null | jq -r --arg c "$CLASS" '.[] | select(.class == $c) | .pid' | head -n1)
+if [[ -n "$old_pid" ]]; then
+    if [[ "${1:-}" == "--restart" ]]; then
+        kill "$old_pid" 2>/dev/null
+        sleep 0.3
+    else
+        hyprctl dispatch "hl.dsp.focus({ window = \"class:^($CLASS)\$\" })" >/dev/null 2>&1
+        "$TODAY" --notify >/dev/null 2>&1 &
+        exit 0
+    fi
+fi
+
+setsid -f alacritty --class "$CLASS" --title "Today" -e "$TODAY" >/dev/null 2>&1
+"$TODAY" --notify >/dev/null 2>&1 &

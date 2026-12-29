@@ -1,0 +1,538 @@
+"""Audio mode (F4) for the Today dashboard: pick speaker / mic, connect Bluetooth, record meetings
+and speech practice.
+
+No logic of its own: it loads `meetrec` (next to this file, also ~/.local/bin/meetrec) as a module.
+Recording runs in a detached ffmpeg, so it keeps going when the dashboard closes; Waybar and
+SUPER+SHIFT+R drive the same recorder.
+
+Left:  Speaker (default sink) · Microphone (default source; Claude Code /voice records from it) ·
+       Bluetooth (paired devices, Enter = connect / disconnect).
+Right: Recorder (status, live Me / Them levels) · Recordings (Enter = open the note) ·
+       details of the highlighted recording + the speech-practice trend.
+"""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import subprocess
+import urllib.parse
+from datetime import datetime
+from pathlib import Path
+
+from rich.console import Group
+from rich.text import Text
+from textual import work
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.widgets import OptionList, Static
+from textual.widgets.option_list import Option
+
+HERE = Path(__file__).resolve().parent
+VAULT = Path.home() / "Documents/Obsidian Vault"
+PRACTICE_LOG = VAULT / "Personal/Speech/practice-scores.jsonl"
+GRADE_LOG = VAULT / "Personal/Speech/drill-scores.jsonl"   # one row per graded drill, written by the Claude tab
+HELP_LINE = ("Enter set default / connect / open note · Space record meeting · p practice · t re-transcribe · "
+             "v pavucontrol · Tab next list · Alt+2 Drills · Alt+3 Claude · F1 / Esc back")
+
+
+def load_drills():
+    try:
+        spec = importlib.util.spec_from_file_location("speech_drills", HERE / "speech_drills.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def load_meetrec():
+    p = HERE / "meetrec"
+    if not p.exists():
+        return None
+    loader = importlib.machinery.SourceFileLoader("meetrec", str(p))
+    spec = importlib.util.spec_from_loader("meetrec", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+mr = load_meetrec()
+sd = load_drills()
+
+
+def rec_label() -> str:
+    """Top-bar text in career mode: shows a running recording so it is never forgotten."""
+    if mr is None:
+        return "⇄ Audio  F4"
+    try:
+        st = mr.status()
+    except Exception:
+        return "⇄ Audio  F4"
+    if st["recording"]:
+        return f"● REC {mr.fmt_dur(st['elapsed'])} · F4"
+    return "⇄ Audio  F4"
+
+
+def level_bar(db: float | None, width: int = 28) -> Text:
+    if db is None:
+        return Text("·" * width, style="dim")
+    frac = max(0.0, min(1.0, (db + 60) / 60))   # -60 dBFS = empty, 0 = full
+    n = int(frac * width)
+    color = "#9ece6a" if db < -12 else "#e0af68" if db < -3 else "#f7768e"
+    t = Text("█" * n, style=color)
+    t.append("░" * (width - n), style="dim")
+    t.append(f" {db:5.0f} dB" if db > -100 else "   silent", style="dim")
+    return t
+
+
+def open_in_obsidian(path: Path) -> bool:
+    try:
+        rel = path.relative_to(VAULT).with_suffix("")
+    except ValueError:
+        return False
+    uri = "obsidian://open?" + urllib.parse.urlencode({"vault": VAULT.name, "file": str(rel)},
+                                                      quote_via=urllib.parse.quote)
+    subprocess.Popen(["xdg-open", uri], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+
+
+class ModeLabel(Static):
+    """Clickable '⇄ Audio' label: same as F4."""
+
+    def on_click(self) -> None:
+        self.app.action_toggle_audio()
+
+
+class AudioList(OptionList):
+    BINDINGS = [Binding("j", "cursor_down", show=False), Binding("k", "cursor_up", show=False)]
+
+
+class AudioView(Vertical):
+    BINDINGS = [
+        Binding("space", "record(False)", show=False),
+        Binding("p", "record(True)", show=False),
+        Binding("t", "retranscribe", show=False),
+        Binding("v", "pavucontrol", show=False),
+        Binding("r", "refresh", show=False),
+        Binding("o", "open_note", show=False),
+        Binding("g", "grade", show=False),
+        Binding("escape", "app.toggle_audio", show=False),
+    ]
+    DEFAULT_CSS = """
+    AudioView { height: 1fr; }
+    #aud-top { height: 1; background: $boost; padding: 0 2; }
+    #aud-status { width: 1fr; }
+    #aud-mode { width: auto; color: $accent; text-style: bold; }
+    #aud-help { height: 1; padding: 0 2; color: $text-muted; }
+    #aud-body { height: 1fr; padding: 0 1; }
+    #aud-left, #aud-right { width: 1fr; height: 1fr; }
+    #aud-right { margin: 0 0 0 1; }
+    AudioList { height: auto; max-height: 12; border: round $primary-darken-1; border-title-color: $accent; }
+    AudioList:focus { border: round $accent; }
+    #aud-bt { height: 1fr; max-height: 100%; }
+    #aud-rec { height: auto; border: round $primary-darken-1; border-title-color: $accent; padding: 0 1; }
+    #aud-list { height: 1fr; max-height: 100%; }
+    #aud-detail-wrap { height: 1fr; border: round $primary-darken-1; border-title-color: $accent; padding: 0 1; }
+    """
+
+    def __init__(self, id: str = "aud") -> None:
+        super().__init__(id=id)
+        self.dev: dict = {}
+        self.bt: list[dict] = []
+        self.recs: list[dict] = []
+        self._bt_busy: set[str] = set()
+        self.grades: dict[str, dict] = {}       # note path -> grade row (drill-scores.jsonl)
+
+    def compose(self):
+        with Horizontal(id="aud-top"):
+            yield Static(id="aud-status")
+            yield ModeLabel("⇄ Career  F1", id="aud-mode")
+        yield Static(HELP_LINE, id="aud-help")
+        with Horizontal(id="aud-body"):
+            with Vertical(id="aud-left"):
+                yield AudioList(id="aud-spk")
+                yield AudioList(id="aud-mic")
+                yield AudioList(id="aud-bt")
+            with Vertical(id="aud-right"):
+                yield Static(id="aud-rec")
+                yield AudioList(id="aud-list")
+                with VerticalScroll(id="aud-detail-wrap"):
+                    yield Static(id="aud-detail")
+
+    def on_mount(self) -> None:
+        titles = {"#aud-spk": "Speaker (output)", "#aud-mic": "Microphone (input) · Claude /voice uses this",
+                  "#aud-bt": "Bluetooth (paired)", "#aud-rec": "Recorder", "#aud-list": "Recordings",
+                  "#aud-detail-wrap": "Details · speech-practice trend"}
+        for sel, t in titles.items():
+            self.query_one(sel).border_title = t
+        self.set_interval(0.5, self._tick_rec)
+        self.set_interval(3, self._tick_dev)
+        if mr is None:
+            self.query_one("#aud-status", Static).update(f"meetrec not found in {HERE}")
+
+    # ---------------------------------------------------------------- show / refresh
+    def activate(self) -> None:
+        self.action_refresh()
+        self.call_after_refresh(self.query_one("#aud-mic").focus)
+
+    def _shown(self) -> bool:   # its mode is open and this tab (not the Claude tab) is showing
+        return bool(getattr(self.app, "aud_mode", False)) and self.display
+
+    def _tick_rec(self) -> None:
+        if self._shown() and mr is not None:
+            self._render_rec()
+
+    def _tick_dev(self) -> None:
+        if self._shown() and mr is not None:
+            self.load()
+
+    def action_refresh(self) -> None:
+        if mr is not None:
+            self.load(bt=True)
+            self._render_rec()
+
+    @work(thread=True, exclusive=True, group="aud-load")
+    def load(self, bt: bool = False) -> None:
+        try:
+            dev = mr.devices()
+            bts = mr.bt_devices()
+            recs = mr.recordings(40)
+        except Exception as e:
+            self.app.call_from_thread(self.notify, f"audio: {e}", severity="error")
+            return
+        self.app.call_from_thread(self._apply, dev, bts, recs)
+
+    def _apply(self, dev: dict, bts: list[dict] | None, recs: list[dict]) -> None:
+        bt_changed = bts is not None and bts != self.bt
+        if bts is not None:
+            self.bt = bts
+        if dev != self.dev:
+            self.dev = dev
+            self._fill("#aud-spk", [self._sink_row(s) for s in dev["sinks"]])
+            self._fill("#aud-mic", [self._mic_row(m) for m in dev["mics"]])
+        if bt_changed or not self.query_one("#aud-bt", AudioList).option_count:
+            self._fill("#aud-bt", [self._bt_row(b) for b in self.bt] or
+                       [Option(Text("no paired devices (pair once with bluetoothctl)", style="dim italic"),
+                               disabled=True)])
+        grades = self._load_grades()
+        if recs != self.recs or grades != self.grades or not self.query_one("#aud-list", AudioList).option_count:
+            self.grades = grades
+            self.recs = recs
+            self._fill("#aud-list", [self._rec_row(r) for r in recs] or
+                       [Option(Text("nothing recorded yet · Space = meeting, p = practice", style="dim italic"),
+                               disabled=True)])
+            self._render_detail()
+        self._render_status()
+
+    def _fill(self, sel: str, opts: list[Option]) -> None:
+        ol = self.query_one(sel, AudioList)
+        keep = ol.highlighted_option.id if ol.highlighted_option is not None else None
+        ol.clear_options()
+        ol.add_options(opts)
+        ids = [o.id for o in opts]
+        if keep in ids:
+            ol.highlighted = ids.index(keep)
+        elif opts and ol.highlighted is None:
+            first = next((i for i, o in enumerate(opts) if not o.disabled), None)
+            ol.highlighted = first
+
+    # ---------------------------------------------------------------- rows
+    @staticmethod
+    def _sink_row(s: dict) -> Option:
+        t = Text("● " if s["default"] else "  ", style="bold #9ece6a")
+        t.append(s["desc"], style="bold" if s["default"] else "")
+        if s["bluetooth"]:
+            t.append("  · Bluetooth", style="#7aa2f7")
+        if "aloop" in s["name"]:
+            t.append("  (virtual loopback)", style="dim")
+        return Option(t, id=s["name"])
+
+    @staticmethod
+    def _mic_row(m: dict) -> Option:
+        t = Text("● " if m["default"] else "  ", style="bold #9ece6a")
+        t.append(m["desc"], style="bold" if m["default"] else "")
+        if m["bluetooth"]:
+            t.append("  · Bluetooth", style="#7aa2f7")
+            if m["is_output_device"]:
+                t.append("  ⚠ your current speaker: using its mic drops it to call quality", style="#f7768e")
+            else:
+                t.append("  (switches to headset mode while in use)", style="dim")
+        if "loopback" in m["name"].lower() or "aloop" in m["name"]:
+            t.append("  (virtual loopback)", style="dim")
+        return Option(t, id=m["name"])
+
+    def _bt_row(self, b: dict) -> Option:
+        half = b["connected"] and not b.get("audio", True)
+        mark, style = ("◐ ", "bold #e0af68") if half else ("● ", "bold #9ece6a") if b["connected"] else ("○ ", "dim")
+        t = Text(mark, style=style)
+        t.append(b["name"], style="bold" if b["connected"] else "")
+        if b["mac"] in self._bt_busy:
+            t.append("  · working…", style="#e0af68")
+        elif half:
+            t.append("  · connected but no audio · Enter to reconnect", style="#e0af68")
+        elif b["connected"]:
+            t.append("  · connected · Enter to disconnect", style="dim")
+        else:
+            t.append("  · Enter to connect", style="dim")
+        return Option(t, id=b["mac"])
+
+    def _rec_row(self, r: dict) -> Option:
+        when = datetime.fromtimestamp(r["start"]).strftime("%a %d %b %H:%M")
+        icon = "🎙" if r.get("mode") == "practice" else "●"
+        t = Text(f"{icon} {when}  ", style="bold" if r.get("status") == "recording" else "")
+        t.append(f"{'drill' if r.get('drill') else r.get('mode', '?'):8} ", style="#bb9af7" if r.get("drill") else "#7aa2f7")
+        t.append(f"{mr.fmt_dur(r.get('duration', 0)) if r.get('duration') else '':>7}  ", style="dim")
+        st = r.get("status", "?")
+        if st == "done":
+            t.append("✓ transcript", style="#9ece6a")
+            g = self.grades.get(r.get("note", ""))
+            if r.get("drill"):
+                t.append(f"  ★ {g.get('overall', '?')}/10" if g else "",
+                         style="bold #e0af68" if g else "dim")
+            if r.get("score"):
+                s = r["score"]
+                t.append(f"  {s['wpm']} wpm · {s['fillers_per_min']} fillers/min", style="dim")
+        elif st == "transcribing":
+            p = r.get("progress")
+            t.append(f"⏳ transcribing {int(p * 100)}%" if p else "⏳ transcribing (loading model)",
+                     style="#e0af68")
+        elif st == "queued":
+            t.append("⏳ queued", style="#e0af68")
+        elif st == "recording":
+            t.append("● recording", style="bold #f7768e")
+        elif st == "error":
+            t.append("✗ failed (t = retry)", style="#f7768e")
+        else:
+            t.append(st, style="dim")
+        if r.get("title"):
+            t.append(f"  {r['title']}", style="italic")
+        return Option(t, id=r["file"])
+
+    # ---------------------------------------------------------------- render
+    def _render_status(self) -> None:
+        d = self.dev
+        spk = next((s["desc"] for s in d.get("sinks", []) if s["default"]), "?")
+        mic = next((m["desc"] for m in d.get("mics", []) if m["default"]), "?")
+        t = Text("🔈 ", style="bold")
+        t.append(spk, style="bold")
+        t.append("    🎙 ", style="bold")
+        t.append(mic, style="bold")
+        self.query_one("#aud-status", Static).update(t)
+
+    def _render_rec(self) -> None:
+        try:
+            st = mr.status()
+        except Exception as e:
+            self.query_one("#aud-rec", Static).update(Text(f"recorder error: {e}", style="#f7768e"))
+            return
+        if st["recording"]:
+            head = Text("● REC ", style="bold #f7768e")
+            head.append(mr.fmt_dur(st["elapsed"]), style="bold")
+            head.append(f"   {st['mode']}", style="#7aa2f7")
+            head.append("   Space / p = stop", style="dim")
+            lines = [head, Text(""), Text("Me   ", style="bold") + level_bar(st["level_me"]),
+                     Text(f"     {st['mic_desc']}", style="dim")]
+            if st["mode"] == "meeting":
+                lines += [Text("Them ", style="bold") + level_bar(st["level_them"]),
+                          Text(f"     {st['speaker_desc']}", style="dim")]
+
+            self.query_one("#aud-rec", Static).update(Group(*lines))
+            self.query_one("#aud-rec").border_title = "Recorder · recording"
+            return
+        d = self.dev
+        spk = next((s["desc"] for s in d.get("sinks", []) if s["default"]), "?")
+        mic_row = next((m for m in d.get("mics", []) if m["default"]), None)
+        t = Text("○ Idle\n\n", style="bold")
+        t.append("Space", style="bold #7aa2f7")
+        t.append("  meeting: Me = ")
+        t.append(mic_row["desc"] if mic_row else "?", style="bold")
+        t.append(", Them = ")
+        t.append(spk, style="bold")
+        t.append("\n")
+        t.append("p    ", style="bold #7aa2f7")
+        t.append("  speech practice: mic only, scored for pace / fillers / pauses\n")
+        t.append("Alt+2", style="bold #bb9af7")
+        t.append(" Drills: interview / client cards, answer out loud, Claude grades it\n")
+        t.append("Transcripts are made locally after you stop (faster-whisper), then land in the vault.",
+                 style="dim")
+        if mic_row and mic_row.get("is_output_device"):
+            t.append("\n⚠ The mic is your speaker's own mic: recording will drop the speaker to call quality.",
+                     style="#f7768e")
+        self.query_one("#aud-rec", Static).update(t)
+        self.query_one("#aud-rec").border_title = "Recorder"
+
+    def _render_detail(self) -> None:
+        ol = self.query_one("#aud-list", AudioList)
+        cur = ol.highlighted_option.id if ol.highlighted_option is not None else None
+        r = next((x for x in self.recs if x["file"] == cur), None)
+        parts: list = []
+        if r:
+            t = Text(f"{Path(r['file']).name}\n", style="bold")
+            t.append(f"mic: {r.get('mic_desc', '?')}\n", style="dim")
+            if r.get("speaker_desc"):
+                t.append(f"speaker: {r['speaker_desc']}\n", style="dim")
+            if r.get("note"):
+                t.append(f"note: {Path(r['note']).name}  (Enter / o opens it)\n", style="#9ece6a")
+            if r.get("words"):
+                t.append(f"words: Me {r['words']['me']} · Them {r['words']['them']}\n")
+            if r.get("score"):
+                s = r["score"]
+                t.append(f"{s['wpm']} wpm overall · {s['wpm_speaking']} while speaking · "
+                         f"{s['fillers_per_min']} fillers/min · um/uh {s['hesitations']} · "
+                         f"crutches {s['crutches']} · long pauses {s['long_pauses']}" +
+                         (f" · short pauses {s['short_pauses_per_min']}/min" if "short_pauses_per_min" in s else "") +
+                         "\n")
+            if r.get("drill"):
+                dr = r["drill"]
+                t.append(f"drill: {dr['title']} ({dr['kind']})\n", style="#bb9af7")
+                g = self.grades.get(r.get("note", ""))
+                if g:
+                    t.append("  ".join(f"{k} {g[k]}" for k in ("structure", "coverage", "clarity", "grammar",
+                                                                "vocabulary", "delivery") if k in g) + "\n",
+                             style="bold #e0af68")
+                    if g.get("focus"):
+                        t.append(f"next time: {g['focus']}\n", style="#e0af68")
+                else:
+                    t.append(f"not graded yet ({r.get('grade_status', 'pending')}) · see the Drills tab\n", style="dim")
+            if r.get("error"):
+                t.append(f"error: {r['error']}\n", style="#f7768e")
+            if r.get("note_err"):
+                t.append(f"{r['note_err']}\n", style="#e0af68")
+            if r.get("transcribed_in"):
+                t.append(f"transcribed in {r['transcribed_in']} s\n", style="dim")
+            parts.append(t)
+        parts.append(self._trend())
+        self.query_one("#aud-detail", Static).update(Group(*parts))
+
+    @staticmethod
+    def _trend() -> Text:
+        try:
+            rows = [json.loads(l) for l in PRACTICE_LOG.read_text().splitlines() if l.strip()][-8:]
+        except (OSError, ValueError):
+            rows = []
+        t = Text("\nSpeech practice", style="bold #7aa2f7")
+        if not rows:
+            t.append("\nno sessions yet. Press p, talk for 2–3 minutes (explain a project, answer an interview "
+                     "question), press p again.", style="dim")
+            return t
+        t.append("   (aim: 130–160 wpm while speaking, under 2 fillers/min)\n", style="dim")
+        t.append(f"{'when':<17}{'wpm':>5}{'speak':>7}{'fill/min':>10}{'um/uh':>7}{'pauses':>8}\n", style="dim")
+        for r in rows:
+            fpm = r["fillers_per_min"]
+            t.append(f"{r['date']:<17}{r['wpm']:>5}{r['wpm_speaking']:>7}")
+            t.append(f"{fpm:>10}", style="#9ece6a" if fpm < 2 else "#e0af68" if fpm < 5 else "#f7768e")
+            t.append(f"{r['hesitations']:>7}{r['long_pauses']:>8}\n")
+        return t
+
+    # ---------------------------------------------------------------- events / actions
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_list.id == "aud-list":
+            self._render_detail()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        oid, lid = event.option.id, event.option_list.id
+        if oid is None or mr is None:
+            return
+        if lid in ("aud-spk", "aud-mic"):
+            kind = "sink" if lid == "aud-spk" else "source"
+            if mr.set_default(kind, oid):
+                self.notify(f"Default {'speaker' if kind == 'sink' else 'mic'}: "
+                            f"{event.option.prompt.plain.strip(' ●').split('  ')[0]}")
+            else:
+                self.notify("pactl failed", severity="error")
+            self.load()
+        elif lid == "aud-bt":
+            b = next((x for x in self.bt if x["mac"] == oid), None)
+            if oid in self._bt_busy:
+                return
+            # what the row shows decides: ● = disconnect, ◐ / ○ = (re)connect
+            self.bt_toggle(oid, "disconnect" if b and b["connected"] and b.get("audio") else "connect")
+        elif lid == "aud-list":
+            self.action_open_note()
+
+    @work(thread=True, group="aud-bt")
+    def bt_toggle(self, mac: str, want: str) -> None:
+        self._bt_busy.add(mac)
+        self.app.call_from_thread(self._fill, "#aud-bt", [self._bt_row(b) for b in self.bt])
+        name = next((b["name"] for b in self.bt if b["mac"] == mac), mac)
+        self.app.call_from_thread(self.notify, f"{name}: {'connecting' if want == 'connect' else 'disconnecting'}…",
+                                  timeout=3)
+        try:
+            ok, msg = mr.bt_toggle(mac, want)
+        except Exception as e:
+            ok, msg = False, f"{type(e).__name__}: {e}"
+        finally:
+            self._bt_busy.discard(mac)
+        self.app.call_from_thread(self.notify, f"{name}: {msg}", title="Bluetooth",
+                                  severity="information" if ok else "error", timeout=5 if ok else 15)
+        self.bt = []   # force a repaint with the new state
+        self.load(bt=True)
+
+    def action_record(self, practice: bool) -> None:
+        if mr is None:
+            return
+        try:
+            st = mr.status()
+            if st["recording"]:
+                m = mr.stop()
+                self.notify(f"Stopped ({mr.fmt_dur(m.get('duration', 0))}). " +
+                            ("Transcribing in the background." if m["status"] == "queued" else "Too short to keep."))
+            else:
+                m = mr.start(practice)
+                self.notify(f"● Recording {m['mode']}")
+        except RuntimeError as e:
+            self.notify(str(e), severity="error")
+        self._render_rec()
+        self.load()
+
+    # ---------------------------------------------------------------- drills
+    @staticmethod
+    def _load_grades() -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        try:
+            for line in GRADE_LOG.read_text().splitlines():
+                if line.strip():
+                    row = json.loads(line)
+                    out[row.get("note", "")] = row
+        except (OSError, ValueError):
+            pass
+        return out
+
+    def action_grade(self) -> None:
+        r = self._selected_rec()
+        if not r or not r.get("note"):
+            self.notify("Pick a recording with a transcript (Recordings list) first.", severity="warning")
+            return
+        what = "drill attempt" if r.get("drill") else "speech practice (no card: skip coverage)"
+        prompt = (f"Grade this {what}: {r['note']} . Follow 'Grading a drill' in CLAUDE.md.")
+        pages = self.app.query_one("#aud-wrap")
+        pages.show_index(pages.pages.index(pages.term.id))
+        self.app.query_one("#dev-aud").type_text(prompt, submit=True)
+
+    def _selected_rec(self) -> dict | None:
+        ol = self.query_one("#aud-list", AudioList)
+        cur = ol.highlighted_option.id if ol.highlighted_option is not None else None
+        return next((x for x in self.recs if x["file"] == cur), None)
+
+    def action_open_note(self) -> None:
+        r = self._selected_rec()
+        if not r or not r.get("note"):
+            self.notify("no transcript yet for this one", severity="warning")
+            return
+        if not open_in_obsidian(Path(r["note"])):
+            subprocess.Popen(["xdg-open", r["note"]], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def action_retranscribe(self) -> None:
+        r = self._selected_rec()
+        if not r or r.get("status") in ("recording", "queued", "transcribing"):
+            return
+        mr.main(["transcribe", r["file"]])
+        self.notify("queued for transcription")
+        self.load()
+
+    def action_pavucontrol(self) -> None:
+        subprocess.Popen(["pavucontrol"], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -1,0 +1,11 @@
+[Unit]
+Description=Log the focused Hyprland window (and Chrome tab) for the Today dashboard / log-day skill
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/focus-logger
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

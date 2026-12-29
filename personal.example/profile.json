@@ -1,0 +1,27 @@
+{
+  "name": "the user",
+  "role": "a software engineer",
+  "self_names": [
+    "your name as the bank prints it"
+  ],
+  "salary_payers": {
+    "your employer as the bank prints it": "salary"
+  },
+  "areas": [
+    [
+      "Learning",
+      "#01ccff",
+      "-career"
+    ],
+    [
+      "Side projects",
+      "#ffb86c",
+      "-Projects-"
+    ],
+    [
+      "Other",
+      "#798bb2",
+      ""
+    ]
+  ]
+}

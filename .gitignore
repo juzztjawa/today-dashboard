@@ -1,0 +1,19 @@
+# dated backups (made before every edit, from before this was a git repo)
+*.bak
+*.bak-*
+*.bak.*
+*.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].bak
+# python
+__pycache__/
+*.pyc
+.venv/
+# build artifacts
+vscode-resume/*.vsix
+# never commit local data or secrets
+.env
+*.env
+*.pem
+*.key
+*.jsonl
+# personal settings and prompts (name, profile, finance rules): see personal_config.py, personal.example/
+personal/
