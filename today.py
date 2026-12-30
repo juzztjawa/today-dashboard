@@ -37,6 +37,7 @@ Usage:
   today --notify   desktop notification with the brief
   today --start-prompt   print exactly what `s` (start block) sends to Claude
   today --fetch-news [--force]   run the daily news brief now (normally automatic)
+  today --queue-mail [--dry]     add system design posts from the newsletters to the reading queue (free)
   today --weekly-review [--force] draft the weekly review into Career/Reviews (normally automatic)
   today --review-facts            print the facts the weekly review is drafted from
 """
@@ -1341,6 +1342,7 @@ def fetch_news(force: bool = False) -> int:
         tmp.write_text(json.dumps(rec, indent=2))
         tmp.replace(NEWS_FILE)
         archive_news(rec)
+        queue_mail_posts()
         log(f"ok {rec['seconds']}s cost=${rec['cost_usd']} gmail={data.get('gmail_status')} denied={rec['denied_tools']}")
         if shutil.which("notify-send"):
             n = sum(len(data.get(k) or []) for k in ("ai", "tech", "finance", *NEWSLETTERS))
@@ -1353,6 +1355,16 @@ def fetch_news(force: bool = False) -> int:
         return 1
     finally:
         NEWS_LOCK.unlink(missing_ok=True)
+
+
+def queue_mail_posts() -> None:
+    """Add the system design posts from today's newsletters to the reading queue (queue_mail.py)."""
+    try:
+        import queue_mail
+        r = subprocess.run([sys.executable, queue_mail.__file__], capture_output=True, text=True, timeout=60)
+        log("queue: " + ((r.stdout.strip().splitlines() or ["no output"])[-1]))
+    except Exception as e:  # the queue is a convenience; never fail a fetch over it
+        log(f"queue: failed {e}")
 
 
 def after_earliest_hour() -> bool:
@@ -1756,7 +1768,7 @@ HELP_MD = """\
 - **Recall** = open `- [ ]` items under that thread's `## Misses` (the quiz blocks keep it).
 - A yellow warning means the planner's *Next step* is 7 or more days old.
 - **Gigs** = the planner's `## Gig tracker` table (Platform | Link | Status | Last checked | Next action). ⚠ marks a platform not checked for 3+ days (or never). Links open in the browser; after visiting, set *Last checked* to today's date in the planner.
-- **Post of the day** = the first unticked row of `Learning/System-Design/*engineering-blog-reading-list*.md` (table `## Queue`): one engineering write-up a day (Discord, Stripe, Manus, Anthropic…), with what to look for and the session it feeds. Click the title to open it; tick `[x]` in the note to move to the next one. (Added 2026-12-25.)
+- **Post of the day** = the first unticked row of `Learning/System-Design/*engineering-blog-reading-list*.md` (table `## Queue`): one engineering write-up a day (Discord, Stripe, Manus, Anthropic…), with what to look for and the session it feeds. Click the title to open it; tick `[x]` in the note to move to the next one. (Added 2026-12-25.) Rows marked **M ·** come from your newsletters: after each news brief, `queue_mail.py` adds the system design posts it found in Gmail (the System design box, plus Medium and other newsletters with a system design title) to the end of the queue, never twice (`today --queue-mail` runs it by hand, free).
 - **Activity today** = real focused time from `focus-logger` (systemd user unit; log in `~/.local/share/today/activity/`): active vs idle, top apps, top 5 browser tabs, and time on distraction sites (⚠; patterns in `~/.config/today/activity.json`). Refreshes every minute. At night say **log my day** to Claude: the `log-day` skill writes `Personal/Day-Log/` and ticks what you finished, after you confirm. (Added 2026-12-28.)
 - **Why** = two life goals and one bucket-list item from `Personal/*life-goals*.md` (tables `## Life goals` and `## Bucket list`), a new set every 10 minutes. Put `done` in a row's last column to retire it. (Replaced the fun facts on 2026-12-23.)
 
@@ -1979,10 +1991,11 @@ def post_md() -> str:
     if not nxt:
         return f"**All {len(rows)} read.** Add new write-ups to the end of the queue."
     n, _, q, post, look, sess = (nxt + [""] * 6)[:6]
-    kind = {"C": "classic", "A": "AI system"}.get(post[:1], "")
-    post = re.sub(r"^[CA]\s*·\s*", "", post)
-    out = [f"**#{n} of {len(rows)}** · {done} read" + (f" · _{kind}_" if kind else ""),
-           f"**{post}**", f"Answers: _\"{q}\"_"]
+    kind = {"C": "classic", "A": "AI system", "M": "from your inbox"}.get(post[:1], "")
+    post = re.sub(r"^[CAM]\s*·\s*", "", post)
+    out = [f"**#{n} of {len(rows)}** · {done} read" + (f" · _{kind}_" if kind else ""), f"**{post}**"]
+    if q:
+        out.append(f"Answers: _\"{q}\"_")
     if look:
         out.append(f"Look for: {look}")
     if sess:
@@ -4571,6 +4584,9 @@ def main(argv: list[str]) -> int:
     if "--review-facts" in argv:
         print(gather_week(review_target(), min(review_target() + timedelta(days=6), date.today())))
         return 0
+    if "--queue-mail" in argv:
+        import queue_mail
+        return queue_mail.main([a for a in argv if a == "--dry"])
     if "--fetch-news" in argv:
         return fetch_news(force="--force" in argv)
     if "--fetch-lab" in argv:

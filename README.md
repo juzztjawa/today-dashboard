@@ -93,6 +93,9 @@ Press `?` in the app for the full manual (the `HELP_MD` string in `today.py`).
 - The vault is read-only to the dashboard, except for the notes its own modes write (transcripts, finance).
 - `today --fetch-news` and `today --weekly-review` start headless Claude runs, which are billed.
   The news run reads newsletters through a Gmail connector; its prompt allows only search and read.
+- After each news run, `queue_mail.py` adds the system design posts it found in the newsletters to the end of the
+  vault reading queue (`Learning/System-Design/*engineering-blog-reading-list*.md`, rows marked `M ·`), never twice.
+  It reads only the saved briefs, so it costs nothing; `today --queue-mail [--dry]` runs it by hand.
 - Transcription runs locally. The optional drill voice (edge-tts) sends the card text to Microsoft; it is
   off by default.
 - No telemetry. Nothing else leaves the machine.
