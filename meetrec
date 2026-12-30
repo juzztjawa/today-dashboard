@@ -29,6 +29,7 @@ Usage:
                                               flags it follows the player that is playing.
   meetrec sources [--json]                    what listener mode can follow: media players + their windows
   meetrec flag                                listener mode: mark "didn't catch that" (last 15 s) + a frame
+  meetrec listen-ignore [APP,…]               apps listener mode never records (default spotify); no args = show
   meetrec status [--json]                     what is recording right now
   meetrec list [--json]                       past recordings, newest first
   meetrec transcribe FILE                     (re)run transcription for a recording
@@ -60,6 +61,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import wl_toplevels  # noqa: E402  (window capture ids; stdlib)
+import audio_settings  # noqa: E402  (listen_ignore; stdlib)
 
 TRANSCRIBER = HERE / "meetrec_transcribe.py"
 LISTEND = HERE / "meetrec_listend.py"   # listener-mode session: player timeline, frames, transcripts at pauses
@@ -73,6 +75,7 @@ DICTD_SOCK = RUN / "dictd.sock"
 LISTEN_PCM = RUN / "listen.pcm"     # raw live copy of what the speaker plays, followed by meetrec_listend.py
 LISTEN_LIVE = RUN / "listen.json"   # the listener session's live state (position, frames, …) for the UI
 LISTEN_FLAGS = RUN / "listen.flags" # one wall-clock time per `meetrec flag`
+LISTEN_SINK = "meetrec_listen"     # private null sink: every app's stream is linked in, except ignored ones
 LEVEL = {1: RUN / "level1.txt", 2: RUN / "level2.txt"}
 RATE = 16000   # what Whisper wants; FLAC at 16 kHz is ~1 MB/min for two channels
 
@@ -256,6 +259,125 @@ def _player_pid(name: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+# ---------------------------------------------------------------- listener: per-app audio
+# The recording is the monitor of a private null sink. Each app's output stream is linked into it *as well as*
+# to the real speaker (pw-link adds a link, it doesn't move the stream), so he hears everything as usual and the
+# recording holds every app except the ignored ones (Spotify by default). New streams (Chrome makes one per play)
+# are linked by listen_link(), which meetrec_listend.py calls every 2 s.
+def listen_sink_up() -> int | None:
+    """Create the null sink if missing; returns its module id (None = failed). Keeps the default speaker."""
+    for line in _run("pactl", "list", "short", "modules").splitlines():
+        if "module-null-sink" in line and f"sink_name={LISTEN_SINK}" in line:
+            return int(line.split()[0])
+    before = _run("pactl", "get-default-sink").strip()
+    out = _run("pactl", "load-module", "module-null-sink", f"sink_name={LISTEN_SINK}",
+               "sink_properties=device.description=meetrec-listener node.passive=true").strip()
+    if not out.isdigit():
+        return None
+    if before and _run("pactl", "get-default-sink").strip() != before:
+        set_default("sink", before)
+    for _ in range(20):   # wait for its ports
+        if _listen_sink_ports(_pw_dump()):
+            break
+        time.sleep(0.1)
+    return int(out)
+
+
+def listen_sink_down(module: int | None) -> None:
+    if module is not None:
+        _run("pactl", "unload-module", str(module))
+
+
+def _pw_dump() -> list[dict]:
+    try:
+        return json.loads(_run("pw-dump", timeout=5) or "[]")
+    except ValueError:
+        return []
+
+
+def _listen_sink_ports(objs: list[dict]) -> dict[str, int]:
+    node = next((o["id"] for o in objs if o.get("type") == "PipeWire:Interface:Node" and
+                 ((o.get("info") or {}).get("props") or {}).get("node.name") == LISTEN_SINK), None)
+    ports = {}
+    for o in objs:
+        p = ((o.get("info") or {}).get("props") or {}) if o.get("type") == "PipeWire:Interface:Port" else {}
+        if node is not None and p.get("node.id") == node and p.get("port.direction") == "in":
+            ports[p.get("audio.channel", "")] = o["id"]
+    return ports
+
+
+def listen_link(ignore: list[str], keep: str = "") -> dict:
+    """Link every app output stream to the listener sink, except apps matching `ignore` (unless they match
+    `keep`, the player being followed). Returns {"linked": [apps], "ignored": [apps]}."""
+    objs = _pw_dump()
+    sink = _listen_sink_ports(objs)
+    if not sink:
+        return {"linked": [], "ignored": [], "error": "no listener sink"}
+    clients = {o["id"]: (o.get("info") or {}).get("props") or {} for o in objs
+               if o.get("type") == "PipeWire:Interface:Client"}
+    links = {((o.get("info") or {}).get("output-port-id"), (o.get("info") or {}).get("input-port-id"))
+             for o in objs if o.get("type") == "PipeWire:Interface:Link"}
+    ports_of: dict[int, list[tuple[str, int]]] = {}
+    for o in objs:
+        p = ((o.get("info") or {}).get("props") or {}) if o.get("type") == "PipeWire:Interface:Port" else {}
+        if p.get("port.direction") == "out" and not p.get("port.monitor"):
+            ports_of.setdefault(p.get("node.id"), []).append((p.get("audio.channel", ""), o["id"]))
+    keep = (keep or "").lower().split(".")[0]
+    res: dict = {"linked": [], "ignored": []}
+    for o in objs:
+        props = (o.get("info") or {}).get("props") or {}
+        if o.get("type") != "PipeWire:Interface:Node" or props.get("media.class") != "Stream/Output/Audio":
+            continue
+        cl = clients.get(props.get("client.id"), {})
+        names = [props.get(k) or cl.get(k) or "" for k in ("application.name", "application.process.binary")]
+        names += [props.get("node.name") or ""]
+        app = next((n for n in names if n), "?")
+        hay = " ".join(names).lower()
+        if any(i and i in hay for i in ignore) and not (keep and keep in hay):
+            res["ignored"].append(app)
+            continue
+        made = False
+        for ch, out_id in ports_of.get(o["id"], []):
+            targets = [sink.get(ch)] if ch in sink else list(sink.values()) if ch in ("MONO", "") else []
+            for in_id in targets:
+                if in_id is not None and (out_id, in_id) not in links:
+                    _run("pw-link", str(out_id), str(in_id), timeout=3)
+                    made = True
+        res["linked"].append(app + (" (new)" if made else ""))
+    return res
+
+
+def link_watch(file: str, ignore: list[str], keep: str) -> None:
+    """`meetrec _link-watch`: a small stdlib process started with the recording (the Whisper session process
+    takes 5-20 s to start; this one is up at once). Chrome opens a new audio stream each time playback starts
+    or resumes after a pause: each one is linked the moment PipeWire announces it (pactl subscribe), else the
+    first words would be lost. A 5 s poll is the safety net. Exits when the recording ends."""
+    import threading
+    proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, bufsize=1)
+    new = threading.Event()
+
+    def reader():
+        for line in proc.stdout:
+            if "'new' on sink-input" in line:
+                new.set()
+    threading.Thread(target=reader, daemon=True).start()
+    last = 0.0
+    try:
+        while (_state() or {}).get("file") == file:
+            if new.wait(0.5):
+                new.clear()
+                for delay in (0.02, 0.15, 0.4):   # its ports appear a moment after the stream itself
+                    time.sleep(delay)
+                    listen_link(ignore, keep)
+                last = time.time()
+            elif time.time() - last >= 5:
+                listen_link(ignore, keep)
+                last = time.time()
+    finally:
+        proc.terminate()
+
+
 def player_state(name: str) -> dict | None:
     """status (Playing / Paused / Stopped), position and length in seconds, title. None if it is gone."""
     out = _run("playerctl", "-p", name, "metadata", "--format",
@@ -344,10 +466,18 @@ def start(practice: bool = False, title: str = "", drill: dict | None = None, di
     dev = devices()
     mic, sink = dev["default_source"], dev["default_sink"]
     mode = "listen" if listen is not None else "dictate" if dictate else "practice" if practice else "meeting"
+    module, ignore = None, []
     if mode == "listen":
         if not sink:
             raise RuntimeError("no default speaker")
-        mic = f"{sink}.monitor"   # what the speaker plays; the mic is not recorded at all
+        ignore = audio_settings.listen_ignore()
+        module = listen_sink_up() if shutil.which("pw-link") and shutil.which("pw-dump") else None
+        if module is not None:   # per-app: every app but the ignored ones (no mic)
+            mic = f"{LISTEN_SINK}.monitor"
+            listen_link(ignore, listen.get("player") or "")   # the watcher starts once the recording is up
+        else:                    # fallback: everything the speaker plays
+            mic = f"{sink}.monitor"
+            ignore = []
     elif not mic:
         raise RuntimeError("no default mic")
     mono = mode != "meeting"
@@ -382,6 +512,8 @@ def start(practice: bool = False, title: str = "", drill: dict | None = None, di
     if proc.poll() is not None:
         err = LOG.read_text().strip()[-400:]
         out.unlink(missing_ok=True)
+        if mode == "listen":
+            listen_sink_down(module)
         raise RuntimeError(f"ffmpeg exited: {err or proc.returncode}")
     name = lambda lst, n: next((d["desc"] for d in lst if d["name"] == n), n)
     meta = {"mode": mode, "title": title.strip(), "file": str(out), "start": now.timestamp(),
@@ -390,7 +522,8 @@ def start(practice: bool = False, title: str = "", drill: dict | None = None, di
             "status": "recording"}
     if mode == "listen":
         meta.update(mic=None, mic_desc=None, speaker=sink, speaker_desc=name(dev["sinks"], sink),
-                    source={"player": listen.get("player"), "window": listen.get("window")},
+                    source={"player": listen.get("player"), "window": listen.get("window"),
+                            "ignore": ignore, "per_app": module is not None},
                     title=meta["title"] or listen.get("title") or "")
     if drill:
         meta["drill"] = drill
@@ -399,7 +532,7 @@ def start(practice: bool = False, title: str = "", drill: dict | None = None, di
     STATE.write_text(json.dumps({"pid": proc.pid, "file": str(out), "mode": mode, "start": meta["start"],
                                  "mic_desc": meta["mic_desc"], "speaker_desc": meta["speaker_desc"]} |
                                 ({"pcm": str(PCM)} if mode == "dictate" else {}) |
-                                ({"pcm": str(LISTEN_PCM)} if mode == "listen" else {})))
+                                ({"pcm": str(LISTEN_PCM), "module": module} if mode == "listen" else {})))
     if mode == "dictate":
         ensure_dictd()
     if mode == "listen":
@@ -411,6 +544,10 @@ def start(practice: bool = False, title: str = "", drill: dict | None = None, di
                    "title": re.sub(r"\.(mp4|webm|mkv|mov|mp3|m4a|wav|ogg)$", "", st0["title"], flags=re.I),
                    "length": st0["length"]}
             out.with_suffix(".timeline.jsonl").write_text(json.dumps(row) + "\n")
+        if module is not None:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_link-watch", str(out),
+                              ",".join(ignore), listen.get("player") or ""], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         start_listend(out)
     return meta
 
@@ -512,6 +649,7 @@ def _finish(st: dict, crashed: bool = False) -> dict:
             PCM.unlink(missing_ok=True)
         return meta
     if meta.get("mode") == "listen":
+        listen_sink_down(st.get("module"))
         if _listend_alive(out):   # it sees the recording end, transcribes the rest, writes the note
             meta["status"] = "transcribing"
             write_meta(out, meta)
@@ -660,8 +798,12 @@ def listen(player: str | None = None, window: str | None = None) -> str:
 
 
 def quiet_music(src: dict) -> bool:
-    """The recording is everything the speaker plays: pause Spotify unless it is what he listens to."""
+    """Only when per-app capture isn't available (or Spotify isn't on the ignore list): the recording is then
+    everything the speaker plays, so pause Spotify unless it is what he listens to."""
     if (src.get("player") or "").startswith("spotify"):
+        return False
+    st = _state() or {}
+    if st.get("mode") == "listen" and st.get("module") is not None and "spotify" in audio_settings.listen_ignore():
         return False
     st = player_state("spotify")
     if st and st["status"] == "Playing":
@@ -767,6 +909,13 @@ def main(argv: list[str]) -> int:
             print(listen(arg("--player"), arg("--window")))
         elif cmd == "flag":
             print(flag())
+        elif cmd == "_link-watch":   # internal: started by `start` for a listener recording
+            link_watch(rest[0], [x for x in (rest[1] if len(rest) > 1 else "").split(",") if x],
+                       rest[2] if len(rest) > 2 else "")
+        elif cmd == "listen-ignore":
+            if rest:
+                audio_settings.set_listen_ignore([a for x in rest for a in x.split(",")])
+            print("listener mode ignores: " + (", ".join(audio_settings.listen_ignore()) or "nothing"))
         elif cmd == "sources":
             srcs = sources()
             if js:

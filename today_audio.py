@@ -61,6 +61,10 @@ def load_meetrec():
 
 
 mr = load_meetrec()
+try:
+    import audio_settings   # next to this file (the dashboard's folder is on sys.path)
+except ImportError:
+    audio_settings = None
 sd = load_drills()
 
 
@@ -145,6 +149,9 @@ class SourcePicker(ModalScreen):
             yield Static(Text("Records only what the speaker plays (no mic). Transcribed each time you pause, "
                               "in video time; rewinds are listed as parts you replayed; a frame of the window "
                               "every 30 s.", style="dim"))
+            ign = ", ".join(audio_settings.listen_ignore()) if audio_settings else ""
+            yield Static(Text(f"Never recorded: {ign or 'nothing'} (your music keeps playing; change with "
+                              "`meetrec listen-ignore app,app`). The app you pick is always recorded.", style="dim"))
             yield OptionList(*[self.row(s) for s in self.sources], id="src-list")
             yield Static("Enter start · Esc cancel · while listening: f flag (didn't catch) · w stop", id="src-hint")
 

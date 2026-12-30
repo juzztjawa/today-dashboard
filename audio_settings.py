@@ -56,8 +56,38 @@ def get(key: str) -> str:
     return env if env else load()[key]
 
 
+def _raw() -> dict:
+    try:
+        raw = json.loads(PATH.read_text())
+    except (OSError, ValueError):
+        raw = {}
+    return raw if isinstance(raw, dict) else {}
+
+
 def save(values: dict) -> None:
     PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps({k: values[k] for k in SETTINGS if k in values}, indent=1) + "\n")
+    keep = {k: v for k, v in _raw().items() if k not in SETTINGS}   # e.g. listen_ignore
+    tmp.write_text(json.dumps(keep | {k: values[k] for k in SETTINGS if k in values}, indent=1) + "\n")
+    tmp.replace(PATH)
+
+
+# Listener mode: apps whose audio is never recorded (matched against the stream's app / binary name, case
+# ignored). The app being followed is always recorded, so picking Spotify itself (a podcast) still works.
+LISTEN_IGNORE_DEFAULT = ["spotify"]
+
+
+def listen_ignore() -> list[str]:
+    env = os.environ.get("MEETREC_LISTEN_IGNORE")
+    if env is not None:
+        return [x.strip().lower() for x in env.split(",") if x.strip()]
+    v = _raw().get("listen_ignore", LISTEN_IGNORE_DEFAULT)
+    return [str(x).strip().lower() for x in v if str(x).strip()] if isinstance(v, list) else LISTEN_IGNORE_DEFAULT
+
+
+def set_listen_ignore(apps: list[str]) -> None:
+    PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(_raw() | {"listen_ignore": [a.strip().lower() for a in apps if a.strip()]},
+                              indent=1) + "\n")
     tmp.replace(PATH)
