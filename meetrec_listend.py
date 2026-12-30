@@ -68,6 +68,7 @@ POLL = 1.0                        # player poll interval (s)
 FRAME_EVERY = float(os.environ.get("MEETREC_FRAME_EVERY", 30))
 CHUNK_MAX = 120.0                 # transcribe at least this often (s of new audio) even with no pause
 FLAG_BACK = 15.0                  # a flag marks this many seconds back
+DEBUG = bool(os.environ.get("MEETREC_LISTEN_DEBUG"))   # log every phrase: KEEP / drop (replay) / skip (paused)
 REPLAY_COVER = 0.6                # share of a segment's video range already heard → it is a replay
 LISTEN_DIR = mt.SPEECH_DIR / "Listening"
 ATTACH = LISTEN_DIR / "attachments"
@@ -214,6 +215,16 @@ class Session:
         if s["pos"] is None:
             return {"title": s["title"] or self.default_title, "pos": None, "playing": playing}
         title = s["title"] or self.default_title
+        # a jump (rewind / seek / next video) between these two polls: the audio after the halfway point (where
+        # cut_points() cuts) belongs to the new position, counted back from the next poll
+        if n and n["pos"] is not None and n["t"] > s["t"]:
+            dt = n["t"] - s["t"]
+            dpos = n["pos"] - s["pos"]
+            jumped = n["title"] != s["title"] or dpos < -1.5 or dpos > dt * max(self.rate, 1.0) * 1.5 + 3
+            if jumped and t >= s["t"] + dt / 2:   # >=: the cut instant starts the new side
+                n_play = n["status"] == "Playing"
+                return {"title": n["title"] or self.default_title, "playing": n_play,
+                        "pos": max(n["pos"] - (n["t"] - t) * self.rate, 0.0) if n_play else n["pos"]}
         # a play / pause inside a gap between polls (the first gap can be 20 s): place it from the positions
         if (n and n["pos"] is not None and n["title"] == s["title"] and n["t"] > s["t"]
                 and 0 <= n["pos"] - s["pos"] <= (n["t"] - s["t"]) * 3 + 0.5):
@@ -287,14 +298,38 @@ class Session:
                                 "file": str(out.relative_to(mt.VAULT)), "why": why})
 
     # ------------------------------------------------------------ transcription
+    def cut_points(self, start: float, end: float) -> list[float]:
+        """Audio times in (start, end) where playback jumped (rewind, seek, another video). The audio is continuous
+        across a jump, so Whisper would happily return one segment holding the original and the replay; cutting
+        there keeps every segment on one side of it. The jump is between two polls: cut halfway."""
+        cuts = []
+        with self.lock:
+            tl = [x for x in self.timeline if start - 2 <= x["t"] <= end + 2]
+        for p, x in zip(tl, tl[1:]):
+            if p["pos"] is None or x["pos"] is None:
+                continue
+            dt = max(x["t"] - p["t"], 0.0)
+            dpos = x["pos"] - p["pos"]
+            jumped = x["title"] != p["title"] or dpos < -1.5 or dpos > dt * max(self.rate, 1.0) * 1.5 + 3
+            c = p["t"] + dt / 2
+            if jumped and start + 0.3 < c < end - 0.3:
+                cuts.append(c)
+        return sorted(cuts)
+
     def transcribe_upto(self, end: float, safe_end: bool) -> None:
-        """Transcribe audio [done, end). safe_end: the audio really ends there (pause / stop), so the last
-        segment is complete; otherwise a segment touching the edge waits for the next chunk."""
+        """Transcribe audio [done, end), in pieces split at every jump in playback. safe_end: the audio really ends
+        there (pause / stop), so the last segment is complete; otherwise a segment touching the edge waits for the
+        next chunk."""
+        for c in self.cut_points(self.done, end):
+            self._transcribe_piece(c, True)
+        self._transcribe_piece(end, safe_end)
+
+    def _transcribe_piece(self, end: float, safe_end: bool) -> None:
         with self.lock:
             a0 = int((self.done - self.buf_start) * BPS) // 2 * 2
             a1 = int((end - self.buf_start) * BPS) // 2 * 2
             raw = bytes(self.audio[max(a0, 0):max(a1, 0)])
-        if len(raw) < BPS:   # under a second: nothing to do yet
+        if len(raw) < BPS // 2:   # under half a second: nothing to do yet
             if safe_end:
                 self.done = max(self.done, end)
             return
@@ -306,18 +341,19 @@ class Session:
         else:
             title_now = self.at(base)["title"]
             t = time.time()
-            it, _ = mt.model().transcribe(a, language="en", beam_size=5, vad_filter=True,
+            it, _ = mt.model().transcribe(a, language="en", beam_size=5, vad_filter=True, word_timestamps=True,
                                           condition_on_previous_text=False,
                                           initial_prompt=self.context.get(title_now) or None)
             segs = [s for s in it if s.text.strip()]
             self.gpu_s += time.time() - t
             log(f"chunk {mmss(base)}–{mmss(base + dur)} ({dur:.0f} s): {len(segs)} segments in {time.time() - t:.1f} s")
-        new_done = base + dur
+        new_done = end if safe_end else base + dur   # exact: byte rounding would start the next piece just before a cut
         if segs and not safe_end and segs[-1].end > dur - 1.0 and base + segs[-1].start > base + 1.0:
             new_done = base + segs[-1].start   # cut mid-sentence: redo it with the next chunk
             segs = segs[:-1]
-        for s in segs:
-            self.add_segment(base + s.start, base + s.end, s.text.strip())
+        for sg in segs:
+            for t0, t1, text in self.phrases(sg):
+                self.add_segment(base + t0, base + t1, text)
         with self.lock:
             self.done = new_done
             cut = int((self.done - self.buf_start) * BPS) // 2 * 2
@@ -325,10 +361,38 @@ class Session:
                 del self.audio[:cut]
                 self.buf_start += cut / BPS
 
+    @staticmethod
+    def phrases(seg) -> list[tuple[float, float, str]]:
+        """A Whisper segment can run for a minute; replays are found per phrase instead (sentence end, a gap
+        ≥ 0.6 s, or 16 words), using the word timestamps."""
+        words = [w for w in (seg.words or []) if w.word.strip()]
+        if not words:
+            return [(seg.start, seg.end, seg.text.strip())]
+        out, cur = [], []
+        for i, w in enumerate(words):
+            cur.append(w)
+            nxt = words[i + 1] if i + 1 < len(words) else None
+            if (nxt is None or w.word.strip()[-1:] in ".?!" or nxt.start - w.end >= 0.6 or len(cur) >= 16):
+                out.append((cur[0].start, cur[-1].end, "".join(x.word for x in cur).strip()))
+                cur = []
+        return out
+
     def add_segment(self, t0: float, t1: float, text: str) -> None:
+        if not DEBUG:
+            return self._add_segment(t0, t1, text)
+        n0, n1 = len(self.segs), len(self.replayed)
+        self._add_segment(t0, t1, text)
+        d = "KEEP" if len(self.segs) > n0 else "drop" if len(self.replayed) > n1 else "skip"
+        p0, p1 = self.at(t0)["pos"], self.at(t1)["pos"]
+        log(f"{d} t {t0:7.1f}-{t1:7.1f} pos {p0 if p0 is None else round(p0, 1)}-{p1 if p1 is None else round(p1, 1)} "
+            f"| {text[:80]}")
+
+    def _add_segment(self, t0: float, t1: float, text: str) -> None:
         w0, w1, wm = self.at(t0), self.at(t1), self.at((t0 + t1) / 2)
-        if self.player and not wm["playing"]:
-            return   # sound while the player was paused: not the video
+        # sound while the player was paused is not the video; but the player also reports short "Paused" blips
+        # (buffering, a quick pause), so drop a phrase only if no part of it was playing
+        if self.player and not any(self.at(t0 + (t1 - t0) * k / 4)["playing"] for k in range(5)):
+            return
         title = wm["title"] or self.default_title
         seg = {"t0": round(t0, 2), "t1": round(t1, 2), "title": title, "text": text,
                "p0": None if w0["pos"] is None else round(w0["pos"], 2),
@@ -355,6 +419,11 @@ class Session:
                                                  for o in self.segs[-30:]):
                     self.replayed.append(seg)
                     return
+            low = text.lower()
+            if len(low.split()) >= 4 and any(SequenceMatcher(None, low, o["text"].lower()).ratio() >= 0.9
+                                             for o in self.segs[-4:] if o["title"] == title):
+                self.replayed.append(seg)   # the same phrase again right away (a replay the timeline missed)
+                return
             self.segs.append(seg)
             words = " ".join(x["text"] for x in self.segs if x["title"] == title).split()
             self.context[title] = " ".join(words[-30:])
@@ -690,6 +759,11 @@ def run_oneshot(flac: Path) -> int:
             s.timeline = [json.loads(l) for l in s.tl_file.read_text().splitlines() if l.strip()]
         except OSError:
             s.timeline = []
+        steps = sorted((x["pos"] - p["pos"]) / (x["t"] - p["t"]) for p, x in zip(s.timeline, s.timeline[1:])
+                       if p["status"] == x["status"] == "Playing" and p["pos"] is not None and x["pos"] is not None
+                       and p["title"] == x["title"] and x["t"] - p["t"] > 0.5
+                       and 0 < x["pos"] - p["pos"] <= 4 * (x["t"] - p["t"]))
+        s.rate = steps[len(steps) // 2] if steps else 1.0   # playback speed (he watches at 1.25-1.5x)
         a = mt.channel(flac, 0)
         s.audio = bytearray((np.clip(a, -1, 1) * 32767).astype("<i2").tobytes())
         s.audio_len = len(a) / RATE
