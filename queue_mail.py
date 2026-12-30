@@ -2,9 +2,9 @@
 """Add system design posts from the newsletters in Gmail to the system design reading queue.
 
 The daily news brief (today --fetch-news) already reads Gmail and keeps every brief in
-~/.local/share/today/news-archive/. This picks the system design posts out of those briefs:
-every item in the "System design" box, plus Medium picks and other newsletters whose title or
-teaser is about system design, architecture, scaling or how a real system works. Each new post
+~/.local/share/today/news-archive/. While the news run reads each email, Claude decides
+whether the post belongs in the system design reading queue (`queue` / `queue_why` on every
+newsletter item). This takes only the posts Claude marked, with no keyword matching. Each new post
 becomes a row at the end of the `## Queue` table in
 Learning/System-Design/*engineering-blog-reading-list*.md, with "M ·" in front of the write-up.
 
@@ -28,23 +28,6 @@ from pathlib import Path
 VAULT = Path(os.environ.get("TODAY_VAULT", "~/Documents/Obsidian Vault")).expanduser()
 SYSDESIGN = VAULT / "Learning/System-Design"
 DATA = Path(os.environ.get("XDG_DATA_HOME", "~/.local/share")).expanduser() / "today"
-
-# A Medium or other-newsletter post counts when its TITLE hits one of these (teasers are too loose).
-# Everything in the brief's "System design" box counts already.
-TOPIC = re.compile(
-    r"system design|distributed|scal(e|es|ing|able|ability)\b|million (users|notifications)|"
-    r"\bkafka\b|\bredis\b|postgres|mysql|dynamodb|cassandra|database schema|pick a database|"
-    r"\bsql\b|cach(e|es|ing)\b|microservice|load balanc|message queue|pub/?sub|event[- ]driven|"
-    r"shard|replicat|consisten|consensus|\braft\b|rate limit|idempoten|back-?pressure|"
-    r"api gateway|design(ing)? (an? )?apis?\b|apis? design|protocols|\bgrpc\b|websocket|\bcdn\b|"
-    r"key-value|unique ids?|job scheduler|inference .*at scale|under the hood|"
-    r"outage|postmortem|backend (engineer|developer|engineering)|trade-?offs",
-    re.I)
-# Promotional mail, news roundups and people stories that only look technical.
-SKIP = re.compile(r"last call|% off|discount|\bsale\b|webinar|giveaway|black friday|frontend|"
-                  r"\bcareer\b|salary|layoff|productivity|pentest|\b(his|her)\b|posted new|"
-                  r"and more\s*$|rundown|techpresso|full course|monthly update", re.I)
-
 
 def norm(title: str) -> str:
     """Comparable title: no '(#212)'-style issue tags, no punctuation, first 48 characters."""
@@ -79,9 +62,9 @@ def candidates() -> list[dict]:
         for box in ("sysdesign", "medium", "letters"):
             for it in data.get(box) or []:
                 title = (it.get("title") or "").strip()
-                if not title or SKIP.search(title):
-                    continue
-                if box != "sysdesign" and not TOPIC.search(title):
+                # Claude's call, made while it read the email in the news run. No keyword fallback:
+                # briefs from before the call existed add nothing.
+                if not title or it.get("queue") is not True:
                     continue
                 key = norm(title)
                 url = it.get("url") or ""
@@ -91,7 +74,8 @@ def candidates() -> list[dict]:
                         old["url"] = url  # a later brief found the real link
                     continue
                 seen[key] = {"title": title, "url": url, "source": (it.get("source") or "").strip(),
-                             "summary": (it.get("summary") or "").strip(), "day": day, "box": box}
+                             "summary": (it.get("summary") or "").strip(), "day": day, "box": box,
+                             "why": (it.get("queue_why") or "").strip()}
     # a post seen under several titles shares its link: keep the first
     by_url: dict[str, dict] = {}
     out = []
@@ -110,7 +94,7 @@ def cell(s: str) -> str:
 
 
 def look_for(c: dict) -> str:
-    s = re.sub(r"^teaser:\s*", "", c["summary"], flags=re.I)
+    s = c["why"] or re.sub(r"^teaser:\s*", "", c["summary"], flags=re.I)
     s = re.sub(r"\s*\d+ min read\.?\s*$", "", s)
     if len(s) > 220:
         s = s[:217].rsplit(" ", 1)[0] + "…"

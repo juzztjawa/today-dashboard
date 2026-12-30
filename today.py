@@ -735,13 +735,16 @@ NEWSLETTERS = {
 
 _ITEM = {"type": "object", "required": ["title", "summary", "source", "url", "details"],
          "properties": {k: {"type": "string"} for k in ("title", "summary", "source", "url", "details")}}
+# Newsletter items also carry Claude's call on the system design reading queue (queue_mail.py reads it).
+_LETTER_ITEM = {"type": "object", "required": [*_ITEM["required"], "queue", "queue_why"],
+                "properties": {**_ITEM["properties"], "queue": {"type": "boolean"}, "queue_why": {"type": "string"}}}
 NEWS_SCHEMA = {
     "type": "object",
     "required": ["tech", "finance", *NEWSLETTERS, "gmail_status"],
     "properties": {
         "tech": {"type": "array", "items": _ITEM},
         "finance": {"type": "array", "items": _ITEM},
-        **{k: {"type": "array", "items": _ITEM} for k in NEWSLETTERS},
+        **{k: {"type": "array", "items": _LETTER_ITEM} for k in NEWSLETTERS},
         "gmail_status": {"type": "string", "enum": ["ok", "not_connected", "no_newsletters", "error"]},
     },
 }
@@ -770,7 +773,17 @@ and fill each box:
 """ + _LETTER_LINES + """
    Each newsletter item: title, 1-3 sentence summary, source, details, and url = the main article link inside \
 the email if there is one, otherwise https://mail.google.com/mail/u/0/#all/<thread id>. A box with no \
-mail in its window is an empty list. gmail_status: ok, no_newsletters (Gmail works but every box is \
+mail in its window is an empty list.
+   queue (every newsletter item, any box): your own judgement, from what you actually read in the email, \
+of whether this post earns a slot in my system design reading queue. true only if reading it teaches \
+system design (architecture, data stores, caching, queues and streams, scaling, consistency, reliability, \
+APIs), prepares me for a system design interview, or breaks down how a real system or app is built, \
+scales or failed (engineering write-ups, case studies, outage postmortems, LLM serving infrastructure). \
+false for news roundups, product or release updates, people or career stories, opinion and hype pieces, \
+plain language or tool tutorials, AI prompting or agent tips without a system behind them, promos, and \
+anything you only know the title of. When unsure, false. queue_why: one short line saying what I'd \
+learn from it for system design, or "" when queue is false.
+   gmail_status: ok, no_newsletters (Gmail works but every box is \
 empty), error, or not_connected if you have no Gmail tools at all.
 
 D. details (every item, web and newsletter): Markdown with 3-6 bullet key points: the facts and \
@@ -1768,7 +1781,7 @@ HELP_MD = """\
 - **Recall** = open `- [ ]` items under that thread's `## Misses` (the quiz blocks keep it).
 - A yellow warning means the planner's *Next step* is 7 or more days old.
 - **Gigs** = the planner's `## Gig tracker` table (Platform | Link | Status | Last checked | Next action). ⚠ marks a platform not checked for 3+ days (or never). Links open in the browser; after visiting, set *Last checked* to today's date in the planner.
-- **Post of the day** = the first unticked row of `Learning/System-Design/*engineering-blog-reading-list*.md` (table `## Queue`): one engineering write-up a day (Discord, Stripe, Manus, Anthropic…), with what to look for and the session it feeds. Click the title to open it; tick `[x]` in the note to move to the next one. (Added 2026-12-25.) Rows marked **M ·** come from your newsletters: after each news brief, `queue_mail.py` adds the system design posts it found in Gmail (the System design box, plus Medium and other newsletters with a system design title) to the end of the queue, never twice (`today --queue-mail` runs it by hand, free).
+- **Post of the day** = the first unticked row of `Learning/System-Design/*engineering-blog-reading-list*.md` (table `## Queue`): one engineering write-up a day (Discord, Stripe, Manus, Anthropic…), with what to look for and the session it feeds. Click the title to open it; tick `[x]` in the note to move to the next one. (Added 2026-12-25.) Rows marked **M ·** come from your newsletters: while the news brief reads each email, Claude decides whether the post belongs in the system design queue, and after the brief `queue_mail.py` adds the ones it picked to the end of the queue, never twice (`today --queue-mail` runs it by hand, free).
 - **Activity today** = real focused time from `focus-logger` (systemd user unit; log in `~/.local/share/today/activity/`): active vs idle, top apps, top 5 browser tabs, and time on distraction sites (⚠; patterns in `~/.config/today/activity.json`). Refreshes every minute. At night say **log my day** to Claude: the `log-day` skill writes `Personal/Day-Log/` and ticks what you finished, after you confirm. (Added 2026-12-28.)
 - **Why** = two life goals and one bucket-list item from `Personal/*life-goals*.md` (tables `## Life goals` and `## Bucket list`), a new set every 10 minutes. Put `done` in a row's last column to retire it. (Replaced the fun facts on 2026-12-23.)
 
