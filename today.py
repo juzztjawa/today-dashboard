@@ -3231,6 +3231,11 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
                     self.set_timer(CLAUDE_EAGER_AFTER + CLAUDE_EAGER_GAP * i, lambda t=t: t.start(claim=False))
             self.set_interval(1, lambda: [t.check_owner() for t in self.query(ClaudeTerm)])
             self.set_interval(0.5, self._check_goto)   # `jump` (SUPER+S) asks for a Claude tab
+            self._view = {"on": "", "hidden": {}}   # "" = not written yet: the first check writes the file
+            for f in FOCUS_LOG.parent.glob("view-*.json"):   # files of dashboards that are gone
+                if f.stem[5:].isdigit() and not pid_alive(int(f.stem[5:]), b"today"):
+                    f.unlink(missing_ok=True)
+            self.set_interval(0.5, self._record_view)
 
         def _locked(self) -> bool:
             """In a side window the mode keys do nothing: it shows one mode only."""
@@ -3921,6 +3926,25 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
                     self.goto_term(txt[1])
                 except Exception as e:   # never let a bad request kill the dashboard
                     self.notify(f"jump: {e}", severity="error")
+
+        def _record_view(self) -> None:
+            """For `jump`'s recently-viewed order: which Claude tab is on screen in this window, and when
+            each one was last hidden. All tabs share one Hyprland window, so its focus history alone
+            can't tell them apart. view-<this pid>.json: {"on": tab id or null, "hidden": {tab id: epoch s}}."""
+            on = next((t.id for t in self.query(ClaudeTerm)
+                       if t.screen is self.screen and t.region.area > 0), None)
+            if on == self._view["on"]:
+                return
+            if self._view["on"]:
+                self._view["hidden"][self._view["on"]] = round(time.time(), 2)
+            self._view["on"] = on
+            f = FOCUS_LOG.with_name(f"view-{os.getpid()}.json")
+            try:
+                tmp = f.with_name(f".{f.name}.tmp")
+                tmp.write_text(json.dumps(self._view))
+                tmp.replace(f)
+            except OSError:
+                pass
 
         def goto_term(self, tid: str) -> None:
             """Show the mode and tab that hold Claude tab `tid` (from F3: Enter on a session running in here)."""

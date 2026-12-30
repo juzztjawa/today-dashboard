@@ -6,7 +6,8 @@ event socket (socket2). In Chrome the window title is the active tab's title, so
 real "looked at" time per app and per tab, not Chrome's "tab was open" time.
 
 Log: ~/.local/share/today/activity/YYYY-MM-DD.jsonl, one JSON object per line:
-  {"t": 1798287354.9, "e": "focus", "app": "google-chrome", "title": "…"}
+  {"t": 1798287354.9, "e": "focus", "app": "google-chrome", "title": "…", "addr": "55d1…"}
+                                         addr = Hyprland window address, no 0x (used by `jump`)
   {"t": …, "e": "hb"}                    heartbeat every 60 s (a gap = asleep / logger down)
   {"t": …, "e": "idle", "after": 120}    from hypridle: no input for `after` seconds
   {"t": …, "e": "active"}                from hypridle: input again
@@ -90,8 +91,8 @@ def listen(path: str) -> None:
     s.connect(path)
     s.settimeout(HEARTBEAT)
     addr, app, title = current_window(path)
-    last = (app, title)
-    write({"e": "focus", "app": app, "title": title})
+    last = (app, title, addr)
+    write({"e": "focus", "app": app, "title": title, "addr": addr})
     day = datetime.now().date()
     buf = b""
     while True:
@@ -105,25 +106,26 @@ def listen(path: str) -> None:
         # A new day starts a new file: restate the focused window at its top.
         if datetime.now().date() != day:
             day = datetime.now().date()
-            write({"e": "focus", "app": last[0], "title": last[1]})
+            write({"e": "focus", "app": last[0], "title": last[1], "addr": last[2]})
         lines, _, buf = buf.rpartition(b"\n")
         new = None
+        cur = last
         for line in lines.decode("utf-8", "replace").splitlines():
             ev, _, data = line.partition(">>")
+            # Hyprland sends activewindow (class, title) then activewindowv2 (address)
             if ev == "activewindowv2":
                 addr = data.removeprefix("0x")
-                if not data:
-                    new = ("", "")          # nothing focused (empty workspace)
+                cur = new = ("", "", "") if not data else (cur[0], cur[1], addr)   # "" = empty workspace
             elif ev == "activewindow":
                 a, _, t = data.partition(",")
-                new = (a, t)
+                cur = new = (a, t, cur[2])
             elif ev == "windowtitlev2":
                 a, _, t = data.partition(",")
                 if a.removeprefix("0x") == addr:   # title change of the focused window (tab switch)
-                    new = (last[0], t)
+                    cur = new = (cur[0], t, addr)
         if new is not None and new != last:
             last = new
-            write({"e": "focus", "app": new[0], "title": new[1]})
+            write({"e": "focus", "app": new[0], "title": new[1], "addr": new[2]})
         _maybe_heartbeat()
 
 
