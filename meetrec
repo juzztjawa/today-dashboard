@@ -22,6 +22,13 @@ Usage:
                                               pauses, stays warm 5 min (journalctl --user -u meetrec-dictd)
   meetrec last [--wait SECS]                  the latest dictation's text (stops it if still recording,
                                               waits for the transcript); Claude Code's /transcript runs it
+  meetrec listen [--player P] [--window ID|none]  start / stop listener mode: records only what the speaker plays
+                                              (no mic), follows the video player's position (MPRIS), grabs a
+                                              frame of its window every 30 s, transcribes at each pause into
+                                              vault Personal/Speech/Listening/ (meetrec_listend.py). Without
+                                              flags it follows the player that is playing.
+  meetrec sources [--json]                    what listener mode can follow: media players + their windows
+  meetrec flag                                listener mode: mark "didn't catch that" (last 15 s) + a frame
   meetrec status [--json]                     what is recording right now
   meetrec list [--json]                       past recordings, newest first
   meetrec transcribe FILE                     (re)run transcription for a recording
@@ -35,6 +42,7 @@ Files:
   $XDG_RUNTIME_DIR/meetrec/          state.json, live level files, ffmpeg log (tmpfs)
   vault Personal/Speech/Meetings/    meeting transcripts
   vault Personal/Speech/Practice/    practice notes;  Personal/Speech/practice-scores.jsonl = scores
+  vault Personal/Speech/Listening/   listener-mode transcripts (+ attachments/<recording>/ frames)
 """
 from __future__ import annotations
 
@@ -50,7 +58,11 @@ from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import wl_toplevels  # noqa: E402  (window capture ids; stdlib)
+
 TRANSCRIBER = HERE / "meetrec_transcribe.py"
+LISTEND = HERE / "meetrec_listend.py"   # listener-mode session: player timeline, frames, transcripts at pauses
 DICTD = HERE / "meetrec_dictd.py"   # streaming dictation daemon (model stays warm IDLE s after use)
 DATA = Path.home() / ".local/share/today/recordings"
 RUN = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "meetrec"
@@ -58,6 +70,9 @@ STATE = RUN / "state.json"
 LOG = RUN / "ffmpeg.log"
 PCM = RUN / "dictate.pcm"           # raw live copy of a dictation's mic, followed by meetrec_dictd.py
 DICTD_SOCK = RUN / "dictd.sock"
+LISTEN_PCM = RUN / "listen.pcm"     # raw live copy of what the speaker plays, followed by meetrec_listend.py
+LISTEN_LIVE = RUN / "listen.json"   # the listener session's live state (position, frames, …) for the UI
+LISTEN_FLAGS = RUN / "listen.flags" # one wall-clock time per `meetrec flag`
 LEVEL = {1: RUN / "level1.txt", 2: RUN / "level2.txt"}
 RATE = 16000   # what Whisper wants; FLAC at 16 kHz is ~1 MB/min for two channels
 
@@ -233,6 +248,52 @@ def bt_toggle(mac: str, want: str | None = None) -> tuple[bool, str]:
                    "Press Enter again to reconnect, or check `journalctl -u bluetooth`."))
 
 
+# ---------------------------------------------------------------- listener sources (players + windows)
+def _player_pid(name: str) -> int | None:
+    out = _run("busctl", "--user", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+               "GetConnectionUnixProcessID", "s", f"org.mpris.MediaPlayer2.{name}", timeout=3)
+    m = re.match(r"u (\d+)", out.strip())
+    return int(m.group(1)) if m else None
+
+
+def player_state(name: str) -> dict | None:
+    """status (Playing / Paused / Stopped), position and length in seconds, title. None if it is gone."""
+    out = _run("playerctl", "-p", name, "metadata", "--format",
+               "{{status}}\t{{position}}\t{{mpris:length}}\t{{title}}\t{{artist}}", timeout=3).rstrip("\n")
+    parts = out.split("\t")
+    if len(parts) < 4 or parts[0] not in ("Playing", "Paused", "Stopped"):
+        return None
+    num = lambda x: int(x) / 1e6 if x.strip().isdigit() else None
+    return {"status": parts[0], "pos": num(parts[1]), "length": num(parts[2]), "title": parts[3].strip(),
+            "artist": parts[4].strip() if len(parts) > 4 else ""}
+
+
+def players() -> list[dict]:
+    rows = []
+    for name in _run("playerctl", "-l", timeout=3).split():
+        st = player_state(name)
+        if st:
+            rows.append({"player": name, "pid": _player_pid(name), **st})
+    return sorted(rows, key=lambda r: r["status"] != "Playing")
+
+
+def sources() -> list[dict]:
+    """What listener mode can follow: each media player with its window (by process id), then the windows
+    with no player (frames + text-only dedup). Playing players first."""
+    wins = wl_toplevels.windows()
+    out, used = [], set()
+    for p in players():
+        w = next((w for w in wins if p["pid"] and w["pid"] == p["pid"] and w["id"]), None)
+        if w:
+            used.add(w["id"])
+        out.append({"player": p["player"], "status": p["status"], "title": p["title"], "artist": p["artist"],
+                    "pos": p["pos"], "length": p["length"], "window": w})
+    for w in wins:
+        if w["id"] and w["id"] not in used and w["app_id"] != "today-dashboard":
+            out.append({"player": None, "status": None, "title": w["title"], "window": w})
+    return out
+
+
 # ---------------------------------------------------------------- recording
 def _alive(pid: int, out: str) -> bool:
     try:
@@ -264,9 +325,12 @@ def _level(ch: int) -> float | None:
     return -120.0 if vals[-1] == "-inf" else float(vals[-1])
 
 
-def start(practice: bool = False, title: str = "", drill: dict | None = None, dictate: bool = False) -> dict:
+def start(practice: bool = False, title: str = "", drill: dict | None = None, dictate: bool = False,
+          listen: dict | None = None) -> dict:
     """drill: a speech_drills card; it rides along in the metadata (mode stays practice).
-    dictate: mic only like practice, but transcribed to plain text (clipboard + /transcript), no note."""
+    dictate: mic only like practice, but transcribed to plain text (clipboard + /transcript), no note.
+    listen: listener mode, a source from sources() ({"player", "window", ...}, either may be None): records
+    the speaker's monitor only (no mic); meetrec_listend.py follows it live."""
     practice = practice or drill is not None
     st = status()
     if st["recording"]:
@@ -279,9 +343,13 @@ def start(practice: bool = False, title: str = "", drill: dict | None = None, di
         f.unlink(missing_ok=True)
     dev = devices()
     mic, sink = dev["default_source"], dev["default_sink"]
-    if not mic:
+    mode = "listen" if listen is not None else "dictate" if dictate else "practice" if practice else "meeting"
+    if mode == "listen":
+        if not sink:
+            raise RuntimeError("no default speaker")
+        mic = f"{sink}.monitor"   # what the speaker plays; the mic is not recorded at all
+    elif not mic:
         raise RuntimeError("no default mic")
-    mode = "dictate" if dictate else "practice" if practice else "meeting"
     mono = mode != "meeting"
     now = datetime.now()
     out = DATA / f"{now:%Y-%m-%d--%H%M%S}-{mode}.flac"
@@ -291,12 +359,14 @@ def start(practice: bool = False, title: str = "", drill: dict | None = None, di
            "-f", "pulse", "-name", "meetrec", "-i", mic]
     extra: list[str] = []
     if mono:
-        raw = mode == "dictate"
+        raw = mode in ("dictate", "listen")
+        pcm = LISTEN_PCM if mode == "listen" else PCM
+        lvl = LEVEL[2] if mode == "listen" else LEVEL[1]   # listen: the level is "Them"
         graph = (f"[0:a]{fmt},asplit={3 if raw else 2}[out][m]{'[raw]' if raw else ''};"
-                 f"[m]{meter},ametadata=mode=print:direct=1:key=lavfi.astats.1.RMS_level:file={LEVEL[1]},anullsink")
+                 f"[m]{meter},ametadata=mode=print:direct=1:key=lavfi.astats.1.RMS_level:file={lvl},anullsink")
         if raw:
-            PCM.unlink(missing_ok=True)
-            extra = ["-map", "[raw]", "-c:a", "pcm_s16le", "-f", "s16le", "-flush_packets", "1", str(PCM)]
+            pcm.unlink(missing_ok=True)
+            extra = ["-map", "[raw]", "-c:a", "pcm_s16le", "-f", "s16le", "-flush_packets", "1", str(pcm)]
     else:
         if not sink:
             raise RuntimeError("no default speaker")
@@ -318,16 +388,64 @@ def start(practice: bool = False, title: str = "", drill: dict | None = None, di
             "mic": mic, "mic_desc": name(dev["mics"], mic),
             "speaker": None if mono else sink, "speaker_desc": None if mono else name(dev["sinks"], sink),
             "status": "recording"}
+    if mode == "listen":
+        meta.update(mic=None, mic_desc=None, speaker=sink, speaker_desc=name(dev["sinks"], sink),
+                    source={"player": listen.get("player"), "window": listen.get("window")},
+                    title=meta["title"] or listen.get("title") or "")
     if drill:
         meta["drill"] = drill
         meta["title"] = meta["title"] or f"Drill · {drill['title']}"
     write_meta(out, meta)
     STATE.write_text(json.dumps({"pid": proc.pid, "file": str(out), "mode": mode, "start": meta["start"],
                                  "mic_desc": meta["mic_desc"], "speaker_desc": meta["speaker_desc"]} |
-                                ({"pcm": str(PCM)} if mode == "dictate" else {})))
+                                ({"pcm": str(PCM)} if mode == "dictate" else {}) |
+                                ({"pcm": str(LISTEN_PCM)} if mode == "listen" else {})))
     if mode == "dictate":
         ensure_dictd()
+    if mode == "listen":
+        src = meta["source"]
+        st0 = player_state(src["player"]) if src.get("player") else None
+        if st0:   # the session process needs 5-20 s to start: give it the player's state from t = 0
+            t0 = time.time() - meta["start"]
+            row = {"t": round(t0, 3), "wall": round(time.time(), 3), "status": st0["status"], "pos": st0["pos"],
+                   "title": re.sub(r"\.(mp4|webm|mkv|mov|mp3|m4a|wav|ogg)$", "", st0["title"], flags=re.I),
+                   "length": st0["length"]}
+            out.with_suffix(".timeline.jsonl").write_text(json.dumps(row) + "\n")
+        start_listend(out)
     return meta
+
+
+def start_listend(out: Path) -> None:
+    """The listener session process: follows the player, grabs frames, transcribes at pauses (warm model)."""
+    LISTEN_LIVE.unlink(missing_ok=True)
+    LISTEN_FLAGS.unlink(missing_ok=True)
+    uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+    cmd = [uv, "run", "--quiet", "--script", str(LISTEND), str(out)]
+    unit = "meetrec-listen-" + re.sub(r"[^A-Za-z0-9]", "-", out.stem)
+    if shutil.which("systemd-run"):
+        r = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}", "-p", "Nice=5",
+                            *(f"--setenv={k}={v}" for k, v in _unit_env().items()), *cmd],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, env={**os.environ, **_unit_env()})
+
+
+def listen_live() -> dict:
+    try:
+        return json.loads(LISTEN_LIVE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _listend_alive(out: Path) -> bool:
+    unit = "meetrec-listen-" + re.sub(r"[^A-Za-z0-9]", "-", out.stem) + ".service"
+    if _run("systemctl", "--user", "is-active", unit).strip() in ("active", "activating"):
+        return True
+    live = listen_live()   # fallback (no systemd): the session writes its pid
+    pid = live.get("pid") if live.get("file") == str(out) else None
+    return bool(pid and Path(f"/proc/{pid}").exists())
 
 
 # ---------------------------------------------------------------- dictation daemon
@@ -393,6 +511,12 @@ def _finish(st: dict, crashed: bool = False) -> dict:
             _dictd({"cmd": "cancel", "file": str(out)}, 0.5)
             PCM.unlink(missing_ok=True)
         return meta
+    if meta.get("mode") == "listen":
+        if _listend_alive(out):   # it sees the recording end, transcribes the rest, writes the note
+            meta["status"] = "transcribing"
+            write_meta(out, meta)
+            return meta
+        LISTEN_PCM.unlink(missing_ok=True)   # session process died: one-shot pass over the FLAC
     if meta.get("mode") == "dictate" and not crashed:
         meta["status"] = "transcribing"
         write_meta(out, meta)
@@ -432,7 +556,9 @@ def queue_transcription(audio: Path, grade_only: bool = False) -> None:
     """Transcribe (and, for a drill, grade with a background Claude) in a low-priority user unit.
     grade_only: skip Whisper, just grade again."""
     uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
-    cmd = [uv, "run", "--quiet", "--script", str(TRANSCRIBER), str(audio)] + (["--grade"] if grade_only else [])
+    script = LISTEND if read_meta(audio).get("mode") == "listen" and not grade_only else TRANSCRIBER
+    cmd = [uv, "run", "--quiet", "--script", str(script), str(audio)] + \
+        (["--grade"] if grade_only else ["--oneshot"] if script == LISTEND else [])
     env = _unit_env()
     unit = ("meetrec-gr-" if grade_only else "meetrec-tx-") + re.sub(r"[^A-Za-z0-9]", "-", audio.stem)
     if shutil.which("systemd-run"):
@@ -457,11 +583,13 @@ def status() -> dict:
         return {"recording": False}
     return {"recording": True, "mode": st["mode"], "file": st["file"], "elapsed": time.time() - st["start"],
             "mic_desc": st.get("mic_desc"), "speaker_desc": st.get("speaker_desc"),
-            "level_me": _level(1), "level_them": _level(2) if st["mode"] == "meeting" else None}
+            "level_me": _level(1) if st["mode"] != "listen" else None,
+            "level_them": _level(2) if st["mode"] in ("meeting", "listen") else None,
+            **({"live": listen_live()} if st["mode"] == "listen" else {})}
 
 
 def toggle(practice: bool = False) -> str:
-    if status()["recording"]:
+    if status()["recording"]:   # stops whatever runs, listener mode included
         m = stop()
         msg = f"Stopped ({fmt_dur(m.get('duration', 0))}). " + \
             ("Transcribing in the background." if m["status"] == "queued" else "Too short, not transcribed.")
@@ -490,6 +618,67 @@ def dictate() -> str:
     m = start(dictate=True)
     notify("● Dictating…", f"Mic: {m['mic_desc']}\nSUPER+Z again to stop")
     return f"dictating → {m['file']}"
+
+
+def pick_source(player: str | None = None, window: str | None = None) -> dict:
+    """CLI / hotkey source choice: the named player (or the one playing, else the first), with its window;
+    window = an id from `meetrec sources`, or "none" for no frames."""
+    srcs = sources()
+    src = None
+    if player:
+        src = next((s for s in srcs if s["player"] == player), None)
+        if src is None:
+            raise RuntimeError(f"no media player {player!r} (meetrec sources)")
+    elif window and window != "none":
+        src = next((s for s in srcs if s["window"] and s["window"]["id"] == window), None)
+    if src is None and not window:   # a video player beats background music: Playing, then Paused, then Spotify
+        rank = lambda s: (s["player"].startswith("spotify"), s["status"] != "Playing")
+        src = min((s for s in srcs if s["player"]), key=rank, default=None)
+    src = dict(src or {"player": None, "title": "", "window": None})
+    if window == "none":
+        src["window"] = None
+    elif window and (not src.get("window") or src["window"]["id"] != window):
+        src["window"] = next((w for w in wl_toplevels.windows() if w["id"] == window), None)
+    return src
+
+
+def listen(player: str | None = None, window: str | None = None) -> str:
+    st = status()
+    if st["recording"] and st["mode"] != "listen":
+        raise RuntimeError(f"a {st['mode']} recording is running ({fmt_dur(st['elapsed'])})")
+    if st["recording"]:
+        m = stop()
+        notify("👂 Listener stopped", f"{fmt_dur(m.get('duration', 0))} · finishing the transcript…")
+        return f"stopped → {m['file']}"
+    src = pick_source(player, window)
+    m = start(listen=src)
+    quiet_music(src)
+    what = src.get("title") or (src["window"]["title"] if src.get("window") else "speaker")
+    notify("👂 Listening", f"{what}\n" + (f"player {src['player']}" if src.get("player") else "no player: text dedup") +
+           (" · frames every 30 s" if src.get("window") else " · no frames"))
+    return f"listening → {m['file']}"
+
+
+def quiet_music(src: dict) -> bool:
+    """The recording is everything the speaker plays: pause Spotify unless it is what he listens to."""
+    if (src.get("player") or "").startswith("spotify"):
+        return False
+    st = player_state("spotify")
+    if st and st["status"] == "Playing":
+        _run("playerctl", "-p", "spotify", "pause")
+        notify("Spotify paused", "listener mode records everything the speaker plays", "low")
+        return True
+    return False
+
+
+def flag() -> str:
+    st = status()
+    if not (st["recording"] and st["mode"] == "listen"):
+        return "not listening"
+    with LISTEN_FLAGS.open("a") as f:
+        f.write(f"{time.time()}\n")
+    notify("⚑ Flagged", "the last 15 s are marked in the transcript", "low")
+    return "flagged"
 
 
 def last_dictation(wait: float = 100) -> tuple[int, str]:
@@ -541,7 +730,7 @@ def waybar() -> dict:
     st = status()
     busy = [r for r in recordings(10) if r.get("status") in ("queued", "transcribing")]
     if st["recording"]:
-        icon = "🎙" if st["mode"] == "practice" else "●"
+        icon = "🎙" if st["mode"] == "practice" else "👂" if st["mode"] == "listen" else "●"
         return {"text": f"{icon} {fmt_dur(st['elapsed'])}", "class": "recording",
                 "tooltip": f"Recording {st['mode']}\nMic: {st['mic_desc']}" +
                            (f"\nSpeaker: {st['speaker_desc']}" if st.get("speaker_desc") else "") +
@@ -573,6 +762,20 @@ def main(argv: list[str]) -> int:
             print(toggle("--practice" in rest))
         elif cmd == "dictate":
             print(dictate())
+        elif cmd == "listen":
+            arg = lambda k: rest[rest.index(k) + 1] if k in rest else None
+            print(listen(arg("--player"), arg("--window")))
+        elif cmd == "flag":
+            print(flag())
+        elif cmd == "sources":
+            srcs = sources()
+            if js:
+                print(json.dumps(srcs))
+            for s in [] if js else srcs:
+                w = s["window"]
+                pos = f" {fmt_dur(s['pos'])}/{fmt_dur(s['length'] or 0)}" if s.get("pos") is not None else ""
+                print(f"{s['player'] or '-':28} {s['status'] or '':8}{pos:14} "
+                      f"{('win ' + w['id'] + ' ws ' + w['workspace']) if w else 'no window':22} {s['title'][:50]}")
         elif cmd == "last":
             code, text = last_dictation(float(rest[rest.index("--wait") + 1]) if "--wait" in rest else 100)
             print(text)
@@ -635,7 +838,7 @@ def main(argv: list[str]) -> int:
             return 2
     except (RuntimeError, IndexError) as e:
         print(f"meetrec: {e}", file=sys.stderr)
-        if cmd in ("toggle", "dictate"):
+        if cmd in ("toggle", "dictate", "listen", "flag"):
             notify("meetrec failed", str(e), "critical")
         return 1
     return 0

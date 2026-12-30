@@ -9,6 +9,8 @@ Left:  Speaker (default sink) · Microphone (default source; Claude Code /voice 
        Bluetooth (paired devices, Enter = connect / disconnect).
 Right: Recorder (status, live Me / Them levels) · Recordings (Enter = open the note) ·
        details of the highlighted recording + the speech-practice trend.
+w = listener mode ("watch"): pick a source (a media player + its window), then only what the speaker plays is recorded and
+transcribed at each pause, in video time, with a frame every 30 s (meetrec_listend.py). f flags "didn't catch".
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ from rich.text import Text
 from textual import work
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
@@ -32,8 +35,8 @@ HERE = Path(__file__).resolve().parent
 VAULT = Path.home() / "Documents/Obsidian Vault"
 PRACTICE_LOG = VAULT / "Personal/Speech/practice-scores.jsonl"
 GRADE_LOG = VAULT / "Personal/Speech/drill-scores.jsonl"   # one row per graded drill, written by the Claude tab
-HELP_LINE = ("Enter set default / connect / open note · Space record meeting · p practice · t re-transcribe · "
-             "v pavucontrol · Tab next list · Alt+2 Drills · Alt+3 Claude · F1 / Esc back")
+HELP_LINE = ("Enter set default / connect / open note · Space meeting · p practice · w listen · f flag · "
+             "t re-transcribe · v pavucontrol · Tab next list · Alt+2 Drills · Alt+3 Claude · F1 / Esc back")
 
 
 def load_drills():
@@ -98,6 +101,72 @@ def open_in_obsidian(path: Path) -> bool:
     return True
 
 
+class SourcePicker(ModalScreen):
+    """Listener mode: what to follow. A media player gives video timestamps + rewind detection; its window
+    gives the frames. Esc cancels."""
+    BINDINGS = [Binding("escape", "cancel", show=False), Binding("j", "down", show=False),
+                Binding("k", "up", show=False)]
+    DEFAULT_CSS = """
+    SourcePicker { align: center middle; }
+    #src-box { width: 100; height: auto; max-height: 85%; border: round $accent; background: $panel; padding: 1 2; }
+    #src-hint { color: $text-muted; margin-top: 1; }
+    #src-box OptionList { height: auto; max-height: 18; margin-top: 1; }
+    """
+
+    def __init__(self, sources: list[dict]) -> None:
+        super().__init__()
+        self.sources = sources + [{"player": None, "title": "", "window": None, "speaker_only": True}]
+
+    @staticmethod
+    def row(s: dict) -> Text:
+        if s.get("speaker_only"):
+            t = Text("   Speaker only", style="bold")
+            t.append("  no player, no frames: listening-time stamps, replays found by text", style="dim")
+            return t
+        w = s.get("window")
+        if s.get("player"):
+            playing = s.get("status") == "Playing"
+            t = Text("▶  " if playing else "⏸  ", style="bold #9ece6a" if playing else "#e0af68")
+            t.append((s.get("title") or "?")[:52], style="bold")
+            if s.get("pos") is not None:
+                t.append(f"  {mr.fmt_dur(s['pos'])}" + (f"/{mr.fmt_dur(s['length'])}" if s.get("length") else ""),
+                         style="dim")
+            t.append(f"  · {s['player'].split('.')[0]}", style="#7aa2f7")
+            t.append(f"  · window ws {w['workspace']}" if w else "  · no window: no frames", style="dim")
+            return t
+        t = Text("▢  ", style="dim")
+        t.append(f"{w['app_id']}: {w['title'][:50]}")
+        t.append(f"  · ws {w['workspace']} · frames only, no player", style="dim")
+        return t
+
+    def compose(self):
+        with Vertical(id="src-box"):
+            yield Static(Text("👂 Listener mode: what are you listening to?", style="bold"))
+            yield Static(Text("Records only what the speaker plays (no mic). Transcribed each time you pause, "
+                              "in video time; rewinds are listed as parts you replayed; a frame of the window "
+                              "every 30 s.", style="dim"))
+            yield OptionList(*[self.row(s) for s in self.sources], id="src-list")
+            yield Static("Enter start · Esc cancel · while listening: f flag (didn't catch) · w stop", id="src-hint")
+
+    def on_mount(self) -> None:
+        ol = self.query_one(OptionList)
+        ol.highlighted = 0
+        ol.focus()
+
+    def action_down(self) -> None:
+        self.query_one(OptionList).action_cursor_down()
+
+    def action_up(self) -> None:
+        self.query_one(OptionList).action_cursor_up()
+
+    def on_option_list_option_selected(self, ev: OptionList.OptionSelected) -> None:
+        ev.stop()
+        self.dismiss(self.sources[ev.option_index])
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class ModeLabel(Static):
     """Clickable '⇄ Audio' label: same as F4."""
 
@@ -113,6 +182,8 @@ class AudioView(Vertical):
     BINDINGS = [
         Binding("space", "record(False)", show=False),
         Binding("p", "record(True)", show=False),
+        Binding("w", "listen", show=False),
+        Binding("f", "flag", show=False),
         Binding("t", "retranscribe", show=False),
         Binding("v", "pavucontrol", show=False),
         Binding("r", "refresh", show=False),
@@ -280,7 +351,7 @@ class AudioView(Vertical):
 
     def _rec_row(self, r: dict) -> Option:
         when = datetime.fromtimestamp(r["start"]).strftime("%a %d %b %H:%M")
-        icon = "🎙" if r.get("mode") == "practice" else "●"
+        icon = "🎙" if r.get("mode") == "practice" else "👂" if r.get("mode") == "listen" else "●"
         t = Text(f"{icon} {when}  ", style="bold" if r.get("status") == "recording" else "")
         t.append(f"{'drill' if r.get('drill') else r.get('mode', '?'):8} ", style="#bb9af7" if r.get("drill") else "#7aa2f7")
         t.append(f"{mr.fmt_dur(r.get('duration', 0)) if r.get('duration') else '':>7}  ", style="dim")
@@ -301,7 +372,7 @@ class AudioView(Vertical):
         elif st == "queued":
             t.append("⏳ queued", style="#e0af68")
         elif st == "recording":
-            t.append("● recording", style="bold #f7768e")
+            t.append("● listening" if r.get("mode") == "listen" else "● recording", style="bold #f7768e")
         elif st == "error":
             t.append("✗ failed (t = retry)", style="#f7768e")
         else:
@@ -331,7 +402,12 @@ class AudioView(Vertical):
             head = Text("● REC ", style="bold #f7768e")
             head.append(mr.fmt_dur(st["elapsed"]), style="bold")
             head.append(f"   {st['mode']}", style="#7aa2f7")
-            head.append("   Space / p = stop", style="dim")
+            head.append("   w = stop · f = flag" if st["mode"] == "listen" else "   Space / p = stop", style="dim")
+            if st["mode"] == "listen":
+                lines = [head, *self._listen_lines(st)]
+                self.query_one("#aud-rec", Static).update(Group(*lines))
+                self.query_one("#aud-rec").border_title = "Recorder · listening"
+                return
             lines = [head, Text(""), Text("Me   ", style="bold") + level_bar(st["level_me"]),
                      Text(f"     {st['mic_desc']}", style="dim")]
             if st["mode"] == "meeting":
@@ -353,6 +429,8 @@ class AudioView(Vertical):
         t.append("\n")
         t.append("p    ", style="bold #7aa2f7")
         t.append("  speech practice: mic only, scored for pace / fillers / pauses\n")
+        t.append("w    ", style="bold #7aa2f7")
+        t.append("  listen: a video / podcast (speaker only), transcribed at each pause, frames every 30 s\n")
         t.append("Alt+2", style="bold #bb9af7")
         t.append(" Drills: interview / client cards, answer out loud, Claude grades it\n")
         t.append("Transcripts are made locally after you stop (faster-whisper), then land in the vault.",
@@ -362,6 +440,40 @@ class AudioView(Vertical):
                      style="#f7768e")
         self.query_one("#aud-rec", Static).update(t)
         self.query_one("#aud-rec").border_title = "Recorder"
+
+    @staticmethod
+    def _listen_lines(st: dict) -> list:
+        lv = st.get("live") or {}
+        out = [Text("")]
+        t = Text("     ")
+        if not lv:
+            t.append("starting the session (≈ 5–20 s)…", style="#e0af68")
+            return out + [t, Text("Them ", style="bold") + level_bar(st.get("level_them"))]
+        playing = lv.get("status") == "Playing"
+        t = Text("▶ " if playing else "⏸ " if lv.get("status") in ("Paused", "Stopped") else "? ",
+                 style="bold #9ece6a" if playing else "#e0af68")
+        t.append((lv.get("title") or "speaker")[:60], style="bold")
+        if lv.get("pos") is not None:
+            t.append(f"  {mr.fmt_dur(lv['pos'])}" + (f" / {mr.fmt_dur(lv['length'])}" if lv.get("length") else ""))
+        if lv.get("rate") and abs(lv["rate"] - 1) > 0.1:
+            t.append(f"  ({lv['rate']:.2g}x)", style="dim")
+        out.append(t)
+        out.append(Text("Them ", style="bold") + level_bar(st.get("level_them")))
+        s = Text(f"{lv.get('words', 0)} words · {lv.get('rewinds', 0)} replayed · {lv.get('flags', 0)} flagged · "
+                 f"{lv.get('frames', 0)} frames", style="#9ece6a")
+        if lv.get("stopping"):
+            s.append("   finishing the transcript…", style="#e0af68")
+        elif lv.get("busy"):
+            s.append("   transcribing…", style="#e0af68")
+        elif not lv.get("ready"):
+            s.append("   loading Whisper…", style="dim")
+        elif lv.get("pending", 0) > 3:
+            s.append(f"   {int(lv['pending'])} s waiting for a pause", style="dim")
+        out.append(s)
+        out.append(Text(f"note: {Path(lv.get('note', '')).name}  (o opens it; it fills in at each pause)", style="dim"))
+        if not lv.get("window"):
+            out.append(Text("no window: no frames", style="dim"))
+        return out
 
     def _render_detail(self) -> None:
         ol = self.query_one("#aud-list", AudioList)
@@ -375,7 +487,16 @@ class AudioView(Vertical):
                 t.append(f"speaker: {r['speaker_desc']}\n", style="dim")
             if r.get("note"):
                 t.append(f"note: {Path(r['note']).name}  (Enter / o opens it)\n", style="#9ece6a")
-            if r.get("words"):
+            if r.get("mode") == "listen":
+                src = r.get("source") or {}
+                lst = r.get("listen") or {}
+                t.append(f"listened to: {src.get('player') or 'speaker only'}"
+                         f"{' · window ' + src['window']['app_id'] if src.get('window') else ''}\n", style="dim")
+                if lst:
+                    t.append(f"{(r.get('words') or {}).get('them', 0)} words · {len(lst.get('rewinds', []))} rewinds · "
+                             f"{len(lst.get('flags', []))} flagged · {len(lst.get('frames', []))} frames\n")
+                t.append("ask about it in the Claude tab (Alt+3)\n", style="dim")
+            elif r.get("words"):
                 t.append(f"words: Me {r['words']['me']} · Them {r['words']['them']}\n")
             if r.get("score"):
                 s = r["score"]
@@ -486,6 +607,49 @@ class AudioView(Vertical):
             self.notify(str(e), severity="error")
         self._render_rec()
         self.load()
+
+    def action_listen(self) -> None:
+        if mr is None:
+            return
+        st = mr.status()
+        if st["recording"] and st["mode"] != "listen":
+            self.notify(f"A {st['mode']} recording is running: stop it first.", severity="warning")
+            return
+        if st["recording"]:
+            m = mr.stop()
+            self.notify(f"Listener stopped ({mr.fmt_dur(m.get('duration', 0))}). Finishing the transcript…")
+            self._render_rec()
+            self.load()
+            return
+        self._pick_source()
+
+    @work(thread=True, exclusive=True, group="aud-src")
+    def _pick_source(self) -> None:
+        try:
+            srcs = mr.sources()
+        except Exception as e:
+            self.app.call_from_thread(self.notify, f"sources: {e}", severity="error")
+            return
+        self.app.call_from_thread(self.app.push_screen, SourcePicker(srcs), self._start_listen)
+
+    def _start_listen(self, src: dict | None) -> None:
+        if not src:
+            return
+        try:
+            m = mr.start(listen=src)
+            paused = mr.quiet_music(src)
+        except RuntimeError as e:
+            self.notify(str(e), severity="error")
+            return
+        self.notify(f"👂 Listening: {m.get('title') or 'speaker'}" + (" · Spotify paused" if paused else ""))
+        self._render_rec()
+        self.load()
+
+    def action_flag(self) -> None:
+        if mr is not None:
+            r = mr.flag()
+            self.notify("⚑ flagged: the last 15 s" if r == "flagged" else "flag works while listening (w)",
+                        severity="information" if r == "flagged" else "warning")
 
     # ---------------------------------------------------------------- drills
     @staticmethod
