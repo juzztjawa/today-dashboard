@@ -90,7 +90,8 @@ Press `?` in the app for the full manual (the `HELP_MD` string in `today.py`).
 
 ## Privacy and cost
 
-- The vault is read-only to the dashboard, except for the notes its own modes write (transcripts, finance).
+- The vault is read-only to the dashboard, except for the notes its own modes write (transcripts, finance)
+  and the rows `queue_mail.py` appends to the system design reading queue.
 - `today --fetch-news` and `today --weekly-review` start headless Claude runs, which are billed.
   The news run reads newsletters through a Gmail connector; its prompt allows only search and read.
 - After each news run, `queue_mail.py` adds the system design posts it found in the newsletters to the end of the
