@@ -7,6 +7,8 @@
 State (~/.local/share/cc-sessions):
   snapshot.json   live set at the last run + the boot it was taken in (boot_id)
   closed.json     every closed session with closedAt + reason ("exit" = you closed it, "shutdown")
+  Each session also keeps "ws": the Hyprland workspace of the window it ran in (read every snapshot),
+  so resuming after a shutdown can reopen it on that workspace.
   shutdown.json   the sessions open when the machine last went down. Written on the first run of a
                   new boot, and only if that set is non-empty, so a boot with no Claude sessions
                   never replaces it.
@@ -159,7 +161,33 @@ def describe(cwd, sid, keep=True):
 
 
 def slim(e):
-    return {k: e.get(k) for k in ("sessionId", "cwd", "name", "startedAt", "status", "entrypoint", "pid", "host")}
+    return {k: e.get(k) for k in ("sessionId", "cwd", "name", "startedAt", "status", "entrypoint", "pid", "host", "ws")}
+
+
+def workspaces(live):
+    """{pid: workspace name} for live sessions, walking up each pid's parents to a Hyprland window.
+    Empty when hyprctl is unavailable (no Hyprland, shutting down)."""
+    try:
+        clients = json.loads(subprocess.run(["hyprctl", "clients", "-j"], capture_output=True,
+                                            text=True, timeout=3).stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    wins = {c.get("pid"): str((c.get("workspace") or {}).get("name", "")) for c in clients}
+    out = {}
+    for e in live:
+        p = e.get("pid")
+        for _ in range(12):
+            if not p or p <= 1:
+                break
+            if p in wins:
+                if wins[p]:
+                    out[e.get("pid")] = wins[p]
+                break
+            try:
+                p = int(Path(f"/proc/{p}/stat").read_text().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                break
+    return out
 
 
 def boot_id():
@@ -206,6 +234,11 @@ def _snapshot():
     live_ids = {e["sessionId"] for e in live}
     prev = load(SNAP, {})
     prev_sessions, prev_at, prev_boot = prev.get("sessions", []), prev.get("takenAt", 0), prev.get("bootId")
+    # Workspace per session: read now; if Hyprland can't say (or the window wasn't found), keep the last one.
+    ws = workspaces(live) if live else {}
+    prev_ws = {s["sessionId"]: s.get("ws") for s in prev_sessions}
+    for e in live:
+        e["ws"] = ws.get(e.get("pid")) or prev_ws.get(e["sessionId"])
     # Snapshots from before boot ids were recorded: compare with the boot time instead.
     new_boot = (prev_boot != boot) if prev_boot else (0 < prev_at < boot_time())
 

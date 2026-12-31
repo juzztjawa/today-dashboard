@@ -10,7 +10,8 @@ Right: the highlighted session's chat.
 Running rows show where they live: "ws N" (a window on Hyprland workspace N) or "here · <mode → tab>" (a Claude
 tab inside this dashboard). Enter = jump there (switches workspace, or mode + tab in here); closed = resume it in
 the dashboard Claude tab it was last open in, in VS Code / Cursor if it ran in their terminal (tagged on the row;
-extension in vscode-resume/), else in a new Alacritty window. R R = resume the shutdown set.
+extension in vscode-resume/), else in a new Alacritty window, on the Hyprland workspace it last ran on
+(cc-sessions records "ws"). R R = resume the shutdown set (each window on its own workspace, focus stays).
 Shutdown sessions resumed and closed again stay in their section, marked "closed again" (R R skips them).
 """
 from __future__ import annotations
@@ -139,6 +140,26 @@ def local_time(ts: str) -> str:
         return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%d %b %H:%M")
     except ValueError:
         return ""
+
+
+def lua_str(s: str) -> str:
+    """s as a Lua long-bracket string literal ([==[...]==]), safe for any content."""
+    n = 0
+    while f"]{'=' * n}]" in s:
+        n += 1
+    return f"[{'=' * n}[{s}]{'=' * n}]"
+
+
+def spawn_on_ws(argv: list[str], ws: str, follow: bool) -> bool:
+    """Start argv through Hyprland so its window opens on workspace `ws` (follow=False: stay where you are)."""
+    cmd = " ".join(cc.shq(a) for a in argv)
+    rule = ws if follow else f"{ws} silent"
+    try:
+        r = subprocess.run(["hyprctl", "dispatch", f"hl.dsp.exec_cmd({lua_str(cmd)}, {{ workspace = {lua_str(rule)} }})"],
+                           capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and r.stdout.strip() == "ok"
 
 
 def hypr_clients() -> list[dict]:
@@ -380,6 +401,8 @@ class SessionsView(Vertical):
             t.append(" · restored", style="dim #e0af68")
         elif from_shutdown and r.get("reason") == "exit":
             t.append(" · closed again", style="dim")
+        if from_shutdown and not r["running"] and r.get("ws") and r.get("host") not in EDITORS:
+            t.append(f" · ws {r['ws']}", style="dim #7dcfff")
         if r.get("host") in EDITORS:
             t.append(f" · {EDITORS[r['host']][1]}", style="#bb9af7")
         place = self._place(r["sessionId"]) if r["running"] else ""
@@ -486,13 +509,15 @@ class SessionsView(Vertical):
         if err:
             self.notify(err, severity="warning" if err.startswith("Already") else "error")
             return
-        where = EDITORS[r["host"]][1] if r.get("host") in EDITORS else "new window"
+        where = (EDITORS[r["host"]][1] if r.get("host") in EDITORS
+                 else f"new window on ws {r['ws']}" if r.get("ws") else "new window")
         self.notify(f"Resuming in {where}: {title}")
         self.set_timer(2, self.action_refresh)
 
-    def _launch(self, r: dict, title: str) -> str | None:
+    def _launch(self, r: dict, title: str, follow: bool = True) -> str | None:
         """Resume a closed session: in its dashboard Claude tab if it was last open there (and that tab
-        is free), else `claude --resume` in a new Alacritty window. Returns an error or None."""
+        is free), else `claude --resume` in a new Alacritty window on the workspace it last ran on
+        (follow=False: open it there without switching). Returns an error or None."""
         if time.time() - self._launched.get(r["sessionId"], 0) < 20:
             return "Already opening that session…"
         owner = getattr(self.app, "term_owning", lambda _: None)(r["sessionId"])
@@ -519,11 +544,10 @@ class SessionsView(Vertical):
             return f"not on PATH: {', '.join(missing)}"
         if not Path(r["cwd"]).is_dir():
             return f"Folder is gone: {r['cwd']}"
-        subprocess.Popen(
-            ["alacritty", "--class", "today-cc-resume", "--title", f"Claude · {title}",
-             "--working-directory", r["cwd"], "-e", "claude", "--resume", r["sessionId"]],
-            start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        argv = ["alacritty", "--class", "today-cc-resume", "--title", f"Claude · {title}",
+                "--working-directory", r["cwd"], "-e", "claude", "--resume", r["sessionId"]]
+        if not (r.get("ws") and spawn_on_ws(argv, r["ws"], follow)):
+            subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self._launched[r["sessionId"]] = time.time()
         return None
 
@@ -542,7 +566,7 @@ class SessionsView(Vertical):
         errors = []
         for r in restore:
             title = cc.clip(r.get("title") or r["desc"]["first"] or r["sessionId"][:8], 40)
-            err = self._launch(r, title)
+            err = self._launch(r, title, follow=False)
             if err:
                 errors.append(f"{title}: {err}")
         opened = len(restore) - len(errors)
