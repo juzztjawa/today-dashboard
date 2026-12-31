@@ -1,0 +1,7 @@
+[Unit]
+Description=Remind about idle Claude Code sessions
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/cc-idle check
+# the notification waits for a click (Open / Mute) after this exits
+KillMode=process

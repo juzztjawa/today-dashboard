@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""cc-idle — remind you of Claude Code sessions you left open and forgot.
+
+  cc-idle check        one pass (systemd timer cc-idle.timer, every minute)
+  cc-idle list         every running session, how long idle, and the next reminder
+  cc-idle go SID       focus that session (the notification's "Open" button)
+  cc-idle mute SID     no more reminders for it until you send it a new message
+
+Idle = time since your last message in that session (its transcript), not since Claude replied.
+A reminder fires as idle time crosses 1h, 3h, 5h, 8h, 12h, 24h, then every 24h; each threshold once.
+No spam: a session the poller sees for the first time (new, resumed after a shutdown) or after a gap
+in polling (boot, suspend) is baselined quietly: thresholds already behind it count as done, so the
+next reminder is the next threshold ahead. While Claude is still working (status busy) nothing fires.
+More than MAX_SINGLE reminders due at once come as one notification.
+The dashboard's own Claude tabs (Career, Fitness Coach, … always open by design) are left out.
+
+Uses ~/.local/bin/cc-sessions (transcript paths) and ~/.local/bin/jump (where each session lives).
+State: ~/.local/share/cc-sessions/idle.json
+"""
+import html
+import importlib.machinery
+import importlib.util
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOURS = [1, 3, 5, 8, 12, 24]   # then every 24 h
+GAP = 300                      # seconds without a poll = boot / suspend: re-baseline quietly
+MAX_SINGLE = 3                 # more due at once → one summary notification
+SKIP_DASHBOARD_TABS = True
+STATE = Path.home() / ".local/share/cc-sessions/idle.json"
+TAIL = 512 * 1024              # bytes read from the end of a transcript to find your last message
+
+
+def load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+cc = load_module("cc_sessions", Path.home() / ".local/bin/cc-sessions")
+jump = load_module("jump", Path.home() / ".local/bin/jump")
+
+
+def level(idle_s):
+    """How many reminder thresholds idle_s has crossed (1h → 1, … 24h → 6, 48h → 7, 72h → 8 …)."""
+    h = idle_s / 3600
+    n = sum(t <= h for t in HOURS)
+    return n + max(0, int(h // 24) - 1)
+
+
+def threshold_h(n):
+    return HOURS[n - 1] if n <= len(HOURS) else 24 * (n - len(HOURS) + 1)
+
+
+def fmt_h(s):
+    h, m = int(s // 3600), int(s % 3600 // 60)
+    return f"{h // 24}d {h % 24}h" if h >= 24 else f"{h}h {m:02d}m" if h else f"{m}m"
+
+
+SKIP_PREFIX = ("<system-reminder", "<local-command", "<command-", "[Request interrupted", "Caveat:")
+
+
+def last_prompt(cwd, sid, cache):
+    """(epoch, text) of your last real message in the transcript, or (0, ''). `cache` {sid: [mtime, size,
+    epoch, text]} skips transcripts unchanged since the last poll (most idle ones: no HDD reads)."""
+    p = cc.jsonl_path(cwd, sid)
+    try:
+        st = p.stat()
+    except OSError:
+        return 0, ""
+    hit = cache.get(sid)
+    if hit and hit[:2] == [st.st_mtime, st.st_size]:
+        return hit[2], hit[3]
+    since, said = 0, ""
+    for tail in (TAIL // 4, TAIL):   # usually found in the last 128 KB
+        since, said = _scan(p, tail)
+        if since or tail >= st.st_size:
+            break
+    cache[sid] = [st.st_mtime, st.st_size, since, said[:400]]
+    return since, said
+
+
+def _scan(p, tail):
+    try:
+        with open(p, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - tail))
+            lines = fh.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return 0, ""
+    for line in reversed(lines):
+        if '"type":"user"' not in line.replace(" ", ""):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") != "user" or d.get("isSidechain") or d.get("isMeta"):
+            continue
+        c = (d.get("message") or {}).get("content")
+        texts = [c] if isinstance(c, str) else [b.get("text", "") for b in c or []
+                                                 if isinstance(b, dict) and b.get("type") == "text"]
+        texts = [t for t in texts if t.strip() and not t.lstrip().startswith(SKIP_PREFIX)]
+        if texts:
+            return cc.iso_ts(d.get("timestamp", "")), texts[-1]
+    return 0, ""
+
+
+def sessions(cache=None):
+    """Running sessions as jump sees them, plus idle info: [{sid, title, ws, place, cwd, status, since, said, pid}]."""
+    reg = {e["sessionId"]: e for e in cc.live_sessions()}
+    out = []
+    for r in jump.entries():
+        e = reg.get(r["sid"])
+        if not e or (SKIP_DASHBOARD_TABS and r["tab"]):
+            continue
+        since, said = last_prompt(r["cwd"], r["sid"], {} if cache is None else cache)
+        since = max(since, (e.get("promptedAt") or 0) / 1000)
+        if not since:
+            continue   # never prompted: nothing to forget
+        title = r["name"] or r["claude_name"]
+        out.append({"sid": r["sid"], "title": title, "ws": r["ws"], "place": r["place"], "cwd": r["cwd"],
+                    "status": r["status"], "since": since, "said": said, "pid": e.get("pid"),
+                    "proc": str(e.get("procStart", ""))})
+    return out
+
+
+def notify(due):
+    if len(due) > MAX_SINGLE:
+        body = "\n".join(f"• {html.escape(cc.clip(s['title'], 40))} · {fmt_h(s['idle'])} · ws {s['ws']}"
+                         for s in sorted(due, key=lambda s: -s["idle"]))
+        subprocess.Popen(["notify-send", "-a", "Claude idle", "-i", "dialog-information",
+                          f"{len(due)} Claude sessions waiting on you", body],
+                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    me = str(Path(__file__).resolve())
+    for s in due:
+        summary = f"Idle {fmt_h(s['idle'])} · {cc.clip(s['title'], 50)}"
+        body = (f"ws {s['ws']} · {s['place']} · {jump.short(s['cwd'])}\n"
+                f"You last said: {cc.clip(s['said'], 140)}")
+        # Waits in the background for a click: Open → focus it, Mute → quiet until your next message.
+        sh = ('a=$(notify-send -a "Claude idle" -i dialog-information -w -A open=Open -A mute="Mute until I reply" '
+              '"$1" "$2"); case "$a" in open) exec "$3" go "$4";; mute) exec "$3" mute "$4";; esac')
+        subprocess.Popen(["sh", "-c", sh, "cc-idle", html.escape(summary), html.escape(body), me, s["sid"]],
+                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def load_state():
+    return cc.load(STATE, {"lastRun": 0, "sessions": {}})
+
+
+def check():
+    now = time.time()
+    state = load_state()
+    gap = now - state.get("lastRun", 0) > GAP
+    old, new, due = state.get("sessions", {}), {}, []
+    prompts = state.get("prompts", {})
+    for s in sessions(prompts):
+        s["idle"] = now - s["since"]
+        lv = level(s["idle"])
+        st = old.get(s["sid"])
+        if (gap or st is None or st.get("proc") != s["proc"] or st.get("since") != s["since"]):
+            # new / resumed / just replied / after boot or suspend: mark passed thresholds done, quietly
+            st = {"since": s["since"], "proc": s["proc"], "fired": lv}
+        elif lv > st["fired"] and s["status"] != "busy" and not st.get("muted"):
+            due.append(s)
+            st["fired"] = lv
+        new[s["sid"]] = st
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    cc.write(STATE, {"lastRun": now, "sessions": new, "prompts": {k: v for k, v in prompts.items() if k in new}})
+    if due:
+        notify(due)
+
+
+def go(sid):
+    r = next((r for r in jump.entries() if r["sid"] == sid), None)
+    if r is None:
+        jump.notify("That Claude session is not running any more.")
+        return 1
+    err = jump.go(r)
+    if err:
+        jump.notify(err)
+    return 1 if err else 0
+
+
+def mute(sid):
+    state = load_state()
+    st = state.get("sessions", {}).get(sid)
+    if st is not None:
+        st["muted"] = True   # cleared by the baseline reset when you send it a new message
+        cc.write(STATE, state)
+    return 0
+
+
+def show():
+    now, state = time.time(), load_state().get("sessions", {})
+    rows = sorted(sessions(load_state().get("prompts", {})), key=lambda s: s["since"])
+    for s in rows:
+        idle = now - s["since"]
+        st = state.get(s["sid"], {})
+        nxt = threshold_h(max(level(idle), st.get("fired", 0)) + 1)
+        flag = " · muted" if st.get("muted") else " · working" if s["status"] == "busy" else ""
+        print(f"{fmt_h(idle):>8}  next {nxt:>3}h  ws {s['ws']:>2}  {cc.clip(s['title'], 45)}{flag}")
+    if not rows:
+        print("no running sessions you have prompted (dashboard tabs are left out)")
+
+
+def main(argv):
+    cmd = argv[0] if argv else "list"
+    if cmd == "check":
+        check()
+    elif cmd == "list":
+        show()
+    elif cmd in ("go", "mute") and len(argv) == 2:
+        return (go if cmd == "go" else mute)(argv[1])
+    else:
+        print(__doc__)
+        return 0 if cmd in ("-h", "--help", "help") else 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

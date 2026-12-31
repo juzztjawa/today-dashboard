@@ -29,6 +29,7 @@ Every mode has its own Claude tab. That tab is a real `claude` process running i
 today.py                 the app: career mode, mode switching, ClaudeTerm (Claude Code in a tab), news, Help
 today_fitness.py         F2 · fitlog.py (CLI the coach uses to log sets) · fitform.py (phone pose data)
 today_sessions.py        F3 · cc-sessions (session registry + systemd snapshot timer)
+cc-idle                  reminders for Claude sessions you left idle (1h, 3h, 5h, 8h, 12h, 24h, then daily)
 today_audio.py           F4 · today_drills.py, speech_drills.py, today_audio_settings.py, audio_settings.py
 meetrec                  recorder CLI · meetrec_transcribe.py (faster-whisper) · meetrec_dictd.py (dictation daemon)
 today_finance.py         F5 · fin_import.py (bank statement import + auto-tagging)
@@ -36,7 +37,7 @@ today_activity.py        focused time per app / tab, from focus_logger.py (Hyprl
 mic-autopause            pauses Spotify while a mic is recording
 today-launch             open / focus the dashboard window, side windows (one mode per window)
 vscode-resume/           tiny VS Code extension: resumes a Claude session in that window's terminal
-systemd/                 user units: cc-sessions snapshot timer, focus-logger, mic-autopause
+systemd/                 user units: cc-sessions snapshot timer, cc-idle timer, focus-logger, mic-autopause
 personal_config.py       loads personal/ (gitignored), falling back to personal.example/
 ```
 
@@ -74,9 +75,10 @@ windows, focus logging), PipeWire + ffmpeg (F4), faster-whisper (local transcrip
 ln -s "$PWD/today.py" ~/.local/bin/today
 ln -s "$PWD/today-launch" ~/.local/bin/today-launch
 ln -s "$PWD/cc-sessions" ~/.local/bin/cc-sessions
+ln -s "$PWD/cc-idle" ~/.local/bin/cc-idle          # needs jump (~/.local/bin/jump) too
 ln -s "$PWD/meetrec" ~/.local/bin/meetrec
 cp systemd/* ~/.config/systemd/user/ && systemctl --user daemon-reload
-systemctl --user enable --now cc-sessions-snapshot.timer focus-logger.service
+systemctl --user enable --now cc-sessions-snapshot.timer cc-idle.timer focus-logger.service
 
 today            # the dashboard (uv installs textual + pyte on first run)
 today --brief    # two plain lines for a shell greeting
