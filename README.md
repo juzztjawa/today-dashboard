@@ -35,6 +35,7 @@ meetrec                  recorder CLI · meetrec_transcribe.py (faster-whisper) 
 today_finance.py         F5 · fin_import.py (bank statement import + auto-tagging)
 today_activity.py        focused time per app / tab, from focus_logger.py (Hyprland event socket)
 mic-autopause            pauses Spotify while a mic is recording
+today_reminders.py       dated reminders: a box in every mode until closed, one desktop notification (CLI: add / list / close)
 today_crash.py           crash auto-fixer: a crash (or unexpected error) opens a Claude session here that fixes it
 today-launch             open / focus the dashboard window, side windows (one mode per window)
 vscode-resume/           tiny VS Code extension: resumes a Claude session in that window's terminal

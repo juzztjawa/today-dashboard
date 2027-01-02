@@ -1751,6 +1751,8 @@ HELP_MD = """\
 
 **Finance mode: F5** (no top-bar label: kept off the career view on purpose). All data is one vault note, `Personal/Finance/*budget-and-finances*.md`, with four tables: **Budget** (category, monthly cap), **EMIs** (total, monthly, months left, outstanding, due day), **Goals** (target, saved) and **Ledger** (one row per income / expense). Edit it in Obsidian any time (**o** opens it); the mode re-reads it within 3 s. **Money (Alt+1):** this month's in / spent / EMIs / saved / net, budget left per day, a daily-spend strip, a bar per budget category (green = on pace for the month, yellow = ahead of pace, red = over the cap), the EMIs (paid this month or due in N days, % paid off) and the goals. **a** add a row in one line: `250 food lunch` (category by prefix: `f` = Food), `+52000 salary` (+ = income), `y 120 travel auto` (y = yesterday, or a `12-26` date first); a live preview shows how it is read. **p** on an EMI logs this month's payment (pre-filled; lowers Months left and Outstanding) · **s** on a goal adds savings to it · **[ ]** previous / next month · **r** re-read. **Ledger (Alt+2):** the month's rows, categories with totals on the left (**Enter** filters), the last 6 months in / out below; **x x** deletes a row (an EMI or Savings row also undoes its effect). **Claude (Alt+3)** runs in `Personal/Finance`, reads the ledger and answers money questions. **F1** / **Esc** / **F5** back. Code: `today_finance.py`.
 
+**Reminders** (every mode): a reminder whose date has come shows as a yellow box under the status line, in every mode, until you click its **✕ close** (or focus it and press **Enter**). The first time it is due you also get one desktop notification. Add one from a terminal: `today_reminders.py add 2027-01-30 "Title" "Body"`; `today_reminders.py list` shows all of them. Stored in `~/.local/share/today/reminders.json`. Code: `today_reminders.py`.
+
 ## Everywhere
 
 | Key / mouse | What it does |
@@ -2085,6 +2087,8 @@ def tui(side: str | None = None) -> int:
     import today_finance as fin
     # Activity box: focused time per app / tab from focus-logger's log (today_activity.py). 2026-12-28.
     import today_activity as act
+    # Reminders bar: dated reminders shown in every mode until closed (today_reminders.py). 2027-01-02.
+    import today_reminders as rem
     NEWS_KEYS = ("ai", "tech", "finance", *NEWSLETTERS)
 
     keep_alt_modifier()
@@ -3112,6 +3116,7 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
                 yield au.ModeLabel("⇄ Audio  F4", id="aud-label")
                 yield cs.ModeLabel("⇄ Sessions  F3", id="sess-label")
                 yield fit.ModeLabel("⇄ Fitness  F2", id="mode-label")
+            yield rem.RemindersBar(notify=not self.side, id="reminders")   # all modes; hidden when none due
             with TabbedContent(initial="today"):
                 with TabPane("Today", id="today"), Horizontal(classes="tab-body"):
                     with VerticalScroll(classes="tab-main"):
