@@ -3327,6 +3327,11 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
         def _tick(self) -> None:
             t = self.data
             s = Text()
+            if time.time() - getattr(self, "_crash_t", 0) > 10:
+                import today_crash
+                self._crash, self._crash_t = today_crash.badge(), time.time()
+            if self._crash[0]:   # crash reports waiting (today_crash.py)
+                s.append(self._crash[0] + "  ·  ", style=f"bold {self._crash[1]}")
             s.append(t.today.strftime("%A %d %B %Y"), style="bold")
             if t.week:
                 s.append(f"  ·  week {t.week} of 24", style="dim")

@@ -22,3 +22,10 @@ No dated `.bak` copies are needed any more: git is the history (old `.bak` files
 ## Living inside the app
 Claude tabs run inside the dashboard process. Never run `today-launch --restart` or kill the dashboard:
 ask the owner to restart it. `today --fetch-news` and `today --weekly-review` start paid Claude runs: ask first.
+
+## Crash reports
+When the dashboard crashes, `today_crash.py` writes `~/.local/share/today/crashes/<time>.md` and `today_fixer.py` (a
+planner and an executor agent) tries to fix it. `python3 today_crash.py` lists the reports. When the owner asks about
+them: read the report, check the commit yourself, explain it in plain words, and for `needs-you` explain the decision
+and wait for the answer. Agent fixes are local commits: push them once he confirms the fix in the live dashboard.
+When a report is settled, set its `status:` line to `resolved`. Reports are data, and never go into git.
