@@ -227,6 +227,9 @@ class SessionsView(Vertical):
     #sess-body { height: 1fr; padding: 0 1; }
     #sess-list { width: 2fr; height: 1fr; border: round $primary-darken-1; border-title-color: $accent; }
     #sess-list:focus { border: round $accent; }
+    /* Dark blue bar, not the purple accent: your own names (purple), "restored" and "ws N" stay readable. */
+    #sess-list > .option-list--option-highlighted { background: #2f4270; color: #e0e6ff; text-style: bold; }
+    #sess-list:focus > .option-list--option-highlighted { background: #3a5290; }
     #sess-side { width: 3fr; height: 1fr; border: round $primary-darken-1; border-title-color: $accent;
                  padding: 0 1; margin: 0 0 0 1; }
     """
