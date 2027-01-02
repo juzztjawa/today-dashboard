@@ -45,6 +45,7 @@ import personal_config as pc   # personal/grader-persona.md
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audio_settings  # noqa: E402  (next to this script; stdlib only)
+import today_notify  # noqa: E402
 
 RATE = 16000
 GPU_MODEL = audio_settings.get("gpu_model")
@@ -113,7 +114,8 @@ def mmss(sec: float) -> str:
 
 
 def notify(title: str, body: str, urgency: str = "normal") -> None:
-    subprocess.run(["notify-send", "-a", "meetrec", "-u", urgency, title, body], capture_output=True, check=False)
+    """Same card as meetrec's own (started → stopped → ready); failures get their own and stay."""
+    today_notify.send(title, body, app="Recorder", urgency=urgency, tag="" if urgency == "critical" else "recorder")
 
 
 def frontmatter(**kv) -> str:
@@ -528,11 +530,11 @@ def run_grade(audio: Path, meta: dict) -> None:
     except Exception as e:
         meta.update(grade_status="error", grade_error=f"{type(e).__name__}: {e}"[:400])
         save_meta(audio, meta)
-        notify("Drill grading failed", meta["grade_error"], "normal")
+        notify("Grading failed", meta["grade_error"], "normal")
         return
     meta.update(grade_status="done", grade=row)
     save_meta(audio, meta)
-    notify(f"★ {row.get('overall')}/10 · {meta['drill']['title']}", f"next: {row.get('focus', '')}")
+    notify(f"{row.get('overall')}/10 · {meta['drill']['title']}", f"Next: {row.get('focus', '')}")
 
 
 # ---------------------------------------------------------------- dictation
@@ -600,9 +602,7 @@ def finish_dictation(audio: Path, meta: dict, words: list[dict], duration: float
                 f.write(json.dumps(row) + "\n")
         except OSError:
             pass
-    head = (f"{stats['wpm_speaking']} wpm · {stats['fillers_per_min']} fillers/min · ready in {latency:g} s\n"
-            if stats else "")
-    notify("✓ Dictation ready (copied)", head + ((text[:160] + ("…" if len(text) > 160 else "")) or "(no speech found)"))
+    notify("Dictation copied" if text else "No speech found", text)
     return meta
 
 
@@ -646,8 +646,8 @@ def main() -> int:
     extra = ""
     if meta.get("score"):
         s = meta["score"]
-        extra = f"\n{s['wpm']} wpm · {s['fillers_per_min']} fillers/min · {s['long_pauses']} long pauses"
-    notify("✓ Transcript ready", f"{note.name}{extra}" + ("\nClaude is grading it…" if meta.get("drill") else ""))
+        extra = f"{s['wpm']} wpm · {s['fillers_per_min']} fillers/min"
+    notify("Transcript ready", " · ".join(filter(None, [extra, "grading…" if meta.get("drill") else ""])))
     print(note)
     if meta.get("drill") and not os.environ.get("MEETREC_NO_GRADE"):
         run_grade(audio, meta)

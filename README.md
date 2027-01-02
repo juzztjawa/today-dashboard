@@ -36,6 +36,7 @@ today_finance.py         F5 · fin_import.py (bank statement import + auto-taggi
 today_activity.py        focused time per app / tab, from focus_logger.py (Hyprland event socket)
 mic-autopause            pauses Spotify while a mic is recording
 today_reminders.py       dated reminders: a box in every mode until closed, one desktop notification (CLI: add / list / close)
+today_notify.py          every desktop notification goes through send() here; the rules for short text are in it
 today_crash.py           crash reports (~/.local/share/today/crashes/*.md), notifications; starts today_fixer.py:
                          a planner + an executor agent (Claude Agent SDK) that fix it in a local commit
 today-launch             open / focus the dashboard window, side windows (one mode per window)

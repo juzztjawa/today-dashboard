@@ -28,7 +28,7 @@ if [[ "${1:-}" == "--window" ]]; then
     exit 0
 fi
 
-# At login, give dunst a moment to start before notifying.
+# At login, give the notification cards (Quickshell) a moment to start before notifying.
 [[ "${1:-}" == "--boot" ]] && sleep 3
 
 old_pid=$(hyprctl clients -j 2>/dev/null | jq -r --arg c "$CLASS" '.[] | select(.class == $c) | .pid' | head -n1)

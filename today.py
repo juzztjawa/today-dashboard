@@ -58,6 +58,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import today_notify
 import personal_config as pc   # personal/ (gitignored): name, about-me, areas; see personal_config.py
 
 VAULT = Path(os.environ.get("TODAY_VAULT", "~/Documents/Obsidian Vault")).expanduser()
@@ -1355,13 +1356,10 @@ def fetch_news(force: bool = False) -> int:
         tmp.write_text(json.dumps(rec, indent=2))
         tmp.replace(NEWS_FILE)
         archive_news(rec)
-        queue_mail_posts()
+        queue_mail_posts(log)
         log(f"ok {rec['seconds']}s cost=${rec['cost_usd']} gmail={data.get('gmail_status')} denied={rec['denied_tools']}")
-        if shutil.which("notify-send"):
-            n = sum(len(data.get(k) or []) for k in ("ai", "tech", "finance", *NEWSLETTERS))
-            subprocess.run(["notify-send", "-a", "Today", "News brief ready",
-                            f"{n} stories."],
-                           check=False)
+        n = sum(len(data.get(k) or []) for k in ("ai", "tech", "finance", *NEWSLETTERS))
+        today_notify.send("News ready", f"{n} stories", tag="news")
         return 0
     except subprocess.TimeoutExpired:
         log("timeout")
@@ -1370,7 +1368,7 @@ def fetch_news(force: bool = False) -> int:
         NEWS_LOCK.unlink(missing_ok=True)
 
 
-def queue_mail_posts() -> None:
+def queue_mail_posts(log) -> None:
     """Add the system design posts from today's newsletters to the reading queue (queue_mail.py)."""
     try:
         import queue_mail
@@ -1722,9 +1720,14 @@ def cmd_brief() -> int:
 
 
 def cmd_notify() -> int:
-    head, body = brief(load())
-    if shutil.which("notify-send"):
-        subprocess.run(["notify-send", "-a", "Today", "-t", "15000", head, body], check=False)
+    """Today's lane and its plan, without the notes in brackets; `today --brief` has the full text."""
+    t = load()
+    if t.lane and len(t.lane) > 2:
+        head, body = t.lane[1], t.lane[2]
+    else:
+        head, body = "Today", brief(t)[1].splitlines()[0]
+    body = re.sub(r"\*\*|[`_]", "", re.sub(r"_?\([^()]*\)_?", "", body))
+    today_notify.send(re.sub(r"\*\*|`", "", head), re.sub(r"\s+([.,;:])", r"\1", body), ms=8000, tag="today")
     return 0
 
 
@@ -3282,7 +3285,7 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
             """In a side window the mode keys do nothing: it shows one mode only."""
             if self.side and getattr(self, "_entered", False):
                 fk, name, _ = self.SIDE_MODES[self.side]
-                self.notify(f"This window shows {name} only ({fk}). SUPER+T = the main dashboard.", timeout=3)
+                self.notify(f"{name} only here. SUPER+T = main", timeout=3)
                 return True
             return False
 
@@ -3366,7 +3369,7 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
                 return
             self.timer_start = time.time()
             self.timer_end = self.timer_start + FOCUS_MINUTES * 60
-            self.notify(f"{FOCUS_MINUTES}-minute focus block started. Press t to stop early.")
+            self.notify(f"Focus: {FOCUS_MINUTES} min · t = stop")
             self._tick()
 
         def _finish_timer(self, early: bool = False) -> None:
@@ -3378,13 +3381,11 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
             lane = self.data.lane[1] if self.data.lane else ""
             if minutes >= 1:
                 log_focus(start, minutes, lane)
-            msg = f"Focus block {'stopped' if early else 'done'}: {minutes:.0f} min logged."
+            msg = f"Focus {'stopped' if early else 'done'} · {minutes:.0f} min"
             self.notify(msg)
             if not early:
                 self.bell()
-                if shutil.which("notify-send"):
-                    subprocess.Popen(["notify-send", "-a", "Today", "Focus block done",
-                                      "Write tomorrow's next step in the planner."])
+                today_notify.send("Focus block done", "Write tomorrow's next step", ms=10000)
             self.load_dashboard()
 
         # ---------------------------------------------------------------- refresh
@@ -4132,15 +4133,15 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
             gname = GROUPS.get(group, group)
             if cls in open_windows():
                 if force_new:
-                    self.notify(f"Close the open {gname} window first.", severity="warning")
+                    self.notify(f"Close {gname} first", severity="warning")
                     return
                 subprocess.run(["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "class:^({cls})$" }})'],
                                capture_output=True, check=False)
                 if shutil.which("wl-copy"):
                     subprocess.run(["wl-copy"], input=prompt, text=True, check=False)
-                    self.notify(f"{gname} session is already open: item copied, paste it there (Ctrl+Shift+V).")
+                    self.notify(f"{gname} is open · item copied, paste it")
                 else:
-                    self.notify(f"{gname} session is already open.")
+                    self.notify(f"{gname} is already open")
                 return
             sid, resume = group_session(group, force_new=force_new)
             args = ["--resume", sid] if resume else [
@@ -4150,7 +4151,7 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
                  "--working-directory", str(CAREER_DIR), "-e", "claude", *args, prompt],
                 start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            self.notify(f"{'Resumed' if resume else 'New'} {gname} session: {title}")
+            self.notify(f"{'Resumed' if resume else 'New'}: {gname}")
             self._sess_t = 0
             self._tick()
 
@@ -4217,7 +4218,7 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
             self._render_tldr()
             self._render_news()
             if loud:
-                self.notify(f"TLDR: {n} stories in the last 4 days.")
+                self.notify(f"TLDR · {n} stories")
 
         def _render_tldr(self) -> None:
             q = self.query_one
@@ -4257,7 +4258,7 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
                 return
             new = max(0, min(getattr(self, attr, 0) + step, n - 1))
             if new == getattr(self, attr, 0):
-                self.notify("No older day stored." if step > 0 else "This is the newest day.")
+                self.notify("Oldest day" if step > 0 else "Newest day")
                 return
             setattr(self, attr, new)
             self.action_close_detail_in(tab)
@@ -4271,7 +4272,7 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
         def _lab_fetched(self, rec: dict, loud: bool) -> None:
             self._render_lab()
             if loud:
-                self.notify("Lab: " + ", ".join(f"{len(v)} {LAB_COLUMNS[k]}" for k, v in rec["columns"].items()))
+                self.notify("Lab · " + ", ".join(f"{len(v)} {LAB_COLUMNS[k]}" for k, v in rec["columns"].items()))
 
         def _render_lab(self) -> None:
             q = self.query_one
@@ -4302,14 +4303,14 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
             url = (it or {}).get("repo") or (it or {}).get("url") or ""
             m = re.match(r"https://github\.com/([^/\s]+)/([^/#?\s]+)", url)
             if not m:
-                self.notify("No GitHub repo on this item." if it else "Select an item first (Lab tab).")
+                self.notify("No GitHub repo here" if it else "Select an item first")
                 return
             owner, name = m.group(1), m.group(2).removesuffix(".git")
             dest = TRY_DIR / f"{owner}__{name}"
             if dest.exists():
-                self.notify(f"Already cloned: {dest}")
+                self.notify(f"Already cloned: {name}")
                 return
-            self.notify(f"Cloning {owner}/{name}…")
+            self.notify(f"Cloning {name}…")
             self._clone(f"https://github.com/{owner}/{name}.git", dest)
 
         @work(thread=True, group="clone")
@@ -4321,7 +4322,7 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
                 ok, err = r.returncode == 0, r.stderr.strip()[-200:]
             except (OSError, subprocess.TimeoutExpired) as e:
                 ok, err = False, str(e)
-            self.call_from_thread(self.notify, f"Cloned to {dest} (not run: read it before running anything)"
+            self.call_from_thread(self.notify, f"Cloned: {dest.name} · read before running"
                                   if ok else f"git clone failed: {err}", severity="information" if ok else "error")
 
         def _render_why(self) -> None:
@@ -4440,7 +4441,7 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
             w = self.focused
             it = w.current() if isinstance(w, NewsList) else None
             if not it:
-                self.notify("Select a news item first (News or Saved tab).")
+                self.notify("Select a news item first")
                 return
             b = load_bookmarks()
             key = item_key(it)
@@ -4457,7 +4458,7 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
                 cat = bookmark(it, cat, section, w.news_date or load_news().get("generated", "")[:10])
                 self.last_category = cat
                 self._bookmarks_changed()
-                self.notify(f"★ {'Moved' if cur else 'Saved'} to {cat}")
+                self.notify(f"★ {cat}")
 
             self.push_screen(CategoryPicker(heading, b["categories"], current=cur or self.last_category), done)
 
@@ -4465,41 +4466,41 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
             w = self.focused
             it = w.current() if isinstance(w, NewsList) else None
             if not it:
-                self.notify("Select a news item first.")
+                self.notify("Select a news item first")
                 return
             hit = unbookmark(item_key(it))
             if hit is None:
-                self.notify("That item isn't saved.")
+                self.notify("Not saved")
                 return
             self._bookmarks_changed()
-            self.notify(f"Removed from {hit.get('category')}: {plain(hit.get('title', ''), 50)}")
+            self.notify(f"Removed from {hit.get('category')}")
 
         def rename_saved_category(self, name: str | None) -> None:
             if name is None:
-                self.notify("Select a category (not All) to rename.")
+                self.notify("Select a category first")
                 return
 
             def done(new: str | None) -> None:
                 if new and new != name:
                     new = rename_category(name, new)
                     self._bookmarks_changed(select=new)
-                    self.notify(f"Renamed {name} → {new}")
+                    self.notify(f"Renamed: {new}")
 
             self.push_screen(CategoryPicker(Text(f"Rename category: {name}", style="bold"), [], value=name),
                              done)
 
         def delete_saved_category(self, name: str | None) -> None:
             if name is None:
-                self.notify("Select a category (not All) to delete.")
+                self.notify("Select a category first")
                 return
             b = load_bookmarks()
             if name == UNSORTED and any(x.get("category") == UNSORTED for x in b["items"]):
-                self.notify("Unsorted still has items: move them (f) or remove them (x) first.",
+                self.notify("Unsorted isn't empty: f = move, x = remove",
                             severity="warning")
                 return
             moved = delete_category(name)
             self._bookmarks_changed(select="")   # "" is not a category, so the list falls back to All
-            self.notify(f"Deleted {name}" + (f"; {moved} item(s) moved to {UNSORTED}" if moved else ""))
+            self.notify(f"Deleted {name}" + (f" · {moved} → {UNSORTED}" if moved else ""))
 
         def _render_review(self) -> None:
             q = self.query_one
@@ -4537,14 +4538,14 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
 
         def action_weekly_review(self) -> None:
             if review_running():
-                self.notify("Weekly review is already being drafted.")
+                self.notify("Review already drafting")
                 return
             # Mid-week (no saved review for this week yet): draft a "so far" preview outside the vault.
             monday = date.today() - timedelta(days=date.today().weekday())
             if review_file(monday) is None and date.today().weekday() != 6:
                 subprocess.Popen([str(Path(__file__).resolve()), "--weekly-review", "--this-week"],
                                  start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                self.notify("Drafting 'this week so far' in the background (~30 s). Sunday's full review is saved to the vault.")
+                self.notify("Drafting this week so far · ~30 s")
                 self.action_tab("dash")
                 return
             f = latest_review()
@@ -4555,18 +4556,18 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
 
         def action_update_news(self) -> None:
             if self.query_one(TabbedContent).active == "tldr":
-                self.notify("Fetching TLDR from tldr.tech…")
+                self.notify("Fetching TLDR…")
                 self.fetch_tldr(force=True)
                 return
             if self.query_one(TabbedContent).active == "lab":
-                self.notify("Fetching papers, trending repos and models…")
+                self.notify("Fetching Lab…")
                 self.fetch_lab_worker(loud=True)
                 return
             if news_running():
-                self.notify("News fetch already running.")
+                self.notify("Already fetching news")
                 return
             spawn_news_fetch(force=True)
-            self.notify("Fetching news in the background; tab 5 updates when it lands.")
+            self.notify("Fetching news…")
             self.set_timer(1.5, self._render_news)
 
         def action_obsidian(self) -> None:

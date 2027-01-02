@@ -17,7 +17,6 @@ The dashboard's own Claude tabs (Career, Fitness Coach, … always open by desig
 Uses ~/.local/bin/cc-sessions (transcript paths) and ~/.local/bin/jump (where each session lives).
 State: ~/.local/share/cc-sessions/idle.json
 """
-import html
 import importlib.machinery
 import importlib.util
 import json
@@ -25,6 +24,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import today_notify  # noqa: E402
 
 HOURS = [1, 3, 5, 8, 12, 24]   # then every 24 h
 GAP = 300                      # seconds without a poll = boot / suspend: re-baseline quietly
@@ -132,21 +134,18 @@ def sessions(cache=None):
 
 def notify(due):
     if len(due) > MAX_SINGLE:
-        body = "\n".join(f"• {html.escape(cc.clip(s['title'], 40))} · {fmt_h(s['idle'])} · ws {s['ws']}"
-                         for s in sorted(due, key=lambda s: -s["idle"]))
-        subprocess.Popen(["notify-send", "-a", "Claude idle", "-i", "dialog-information",
-                          f"{len(due)} Claude sessions waiting on you", body],
-                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        longest = max(due, key=lambda s: s["idle"])
+        today_notify.send(f"{len(due)} idle sessions", f"Longest: {fmt_h(longest['idle'])} · {longest['title']}",
+                          app="Claude", ms=12000)
         return
     me = str(Path(__file__).resolve())
     for s in due:
-        summary = f"Idle {fmt_h(s['idle'])} · {cc.clip(s['title'], 50)}"
-        body = (f"ws {s['ws']} · {s['place']} · {jump.short(s['cwd'])}\n"
-                f"You last said: {cc.clip(s['said'], 140)}")
+        cmd = today_notify.argv(s["title"], f"Idle {fmt_h(s['idle'])} · workspace {s['ws']}", app="Claude",
+                                tag=f"idle-{s['sid']}", ms=15000, actions={"open": "Open", "mute": "Mute"})
         # Waits in the background for a click: Open → focus it, Mute → quiet until your next message.
-        sh = ('a=$(notify-send -a "Claude idle" -i dialog-information -w -A open=Open -A mute="Mute until I reply" '
-              '"$1" "$2"); case "$a" in open) exec "$3" go "$4";; mute) exec "$3" mute "$4";; esac')
-        subprocess.Popen(["sh", "-c", sh, "cc-idle", html.escape(summary), html.escape(body), me, s["sid"]],
+        sh = ('me=$1 sid=$2; shift 2; a=$("$@"); '
+              'case "$a" in open) exec "$me" go "$sid";; mute) exec "$me" mute "$sid";; esac')
+        subprocess.Popen(["sh", "-c", sh, "cc-idle", me, s["sid"], *cmd],
                          start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -180,7 +179,7 @@ def check():
 def go(sid):
     r = next((r for r in jump.entries() if r["sid"] == sid), None)
     if r is None:
-        jump.notify("That Claude session is not running any more.")
+        jump.notify("Session ended")
         return 1
     err = jump.go(r)
     if err:

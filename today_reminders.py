@@ -16,13 +16,13 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import shutil
-import subprocess
 import sys
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
+
+import today_notify
 
 FILE = Path(os.environ.get("XDG_DATA_HOME", "~/.local/share")).expanduser() / "today/reminders.json"
 
@@ -87,10 +87,8 @@ def notify_new(today: date | None = None) -> list[dict]:
         for r in items:
             if r.get("closed") or r.get("notified") or r.get("due", "9999") > today_s:
                 continue
-            if shutil.which("notify-send"):
-                subprocess.run(["notify-send", "-a", "Today", "-u", "critical", f"⏰ {r['title']}",
-                                "Open the dashboard: the reminder stays there until you close it."],
-                               timeout=5, check=False)
+            today_notify.send(r["title"], "Reminder · due today" if r.get("due") == today_s else f"Reminder · due {r['due']}",
+                              ms=0)
             r["notified"] = datetime.now().isoformat(timespec="seconds")
             sent.append(r)
         if sent:
@@ -148,7 +146,7 @@ try:
             if self.notify_due:
                 try:
                     notify_new()
-                except (OSError, subprocess.SubprocessError):
+                except OSError:
                     pass
             items = due()
             ids = [r["id"] for r in items]

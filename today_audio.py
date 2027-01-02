@@ -570,7 +570,7 @@ class AudioView(Vertical):
         if lid in ("aud-spk", "aud-mic"):
             kind = "sink" if lid == "aud-spk" else "source"
             if mr.set_default(kind, oid):
-                self.notify(f"Default {'speaker' if kind == 'sink' else 'mic'}: "
+                self.notify(f"{'Speaker' if kind == 'sink' else 'Mic'}: "
                             f"{event.option.prompt.plain.strip(' ●').split('  ')[0]}")
             else:
                 self.notify("pactl failed", severity="error")
@@ -609,8 +609,8 @@ class AudioView(Vertical):
             st = mr.status()
             if st["recording"]:
                 m = mr.stop()
-                self.notify(f"Stopped ({mr.fmt_dur(m.get('duration', 0))}). " +
-                            ("Transcribing in the background." if m["status"] == "queued" else "Too short to keep."))
+                self.notify(f"Stopped · {mr.fmt_dur(m.get('duration', 0))} · " +
+                            ("transcribing" if m["status"] == "queued" else "too short"))
             else:
                 m = mr.start(practice)
                 self.notify(f"● Recording {m['mode']}")
@@ -624,11 +624,11 @@ class AudioView(Vertical):
             return
         st = mr.status()
         if st["recording"] and st["mode"] != "listen":
-            self.notify(f"A {st['mode']} recording is running: stop it first.", severity="warning")
+            self.notify(f"Stop the {st['mode']} recording first", severity="warning")
             return
         if st["recording"]:
             m = mr.stop()
-            self.notify(f"Listener stopped ({mr.fmt_dur(m.get('duration', 0))}). Finishing the transcript…")
+            self.notify(f"Stopped · {mr.fmt_dur(m.get('duration', 0))} · transcribing")
             self._render_rec()
             self.load()
             return
@@ -661,7 +661,7 @@ class AudioView(Vertical):
     def action_flag(self) -> None:
         if mr is not None:
             r = mr.flag()
-            self.notify("⚑ flagged: the last 15 s" if r == "flagged" else "flag works while listening (w)",
+            self.notify("⚑ Flagged" if r == "flagged" else "Not listening (w = start)",
                         severity="information" if r == "flagged" else "warning")
 
     # ---------------------------------------------------------------- drills
@@ -680,7 +680,7 @@ class AudioView(Vertical):
     def action_grade(self) -> None:
         r = self._selected_rec()
         if not r or not r.get("note"):
-            self.notify("Pick a recording with a transcript (Recordings list) first.", severity="warning")
+            self.notify("Pick a transcribed recording first", severity="warning")
             return
         what = "drill attempt" if r.get("drill") else "speech practice (no card: skip coverage)"
         prompt = (f"Grade this {what}: {r['note']} . Follow 'Grading a drill' in CLAUDE.md.")
@@ -696,7 +696,7 @@ class AudioView(Vertical):
     def action_open_note(self) -> None:
         r = self._selected_rec()
         if not r or not r.get("note"):
-            self.notify("no transcript yet for this one", severity="warning")
+            self.notify("No transcript yet", severity="warning")
             return
         if not open_in_obsidian(Path(r["note"])):
             subprocess.Popen(["xdg-open", r["note"]], start_new_session=True,
@@ -707,7 +707,7 @@ class AudioView(Vertical):
         if not r or r.get("status") in ("recording", "queued", "transcribing"):
             return
         mr.main(["transcribe", r["file"]])
-        self.notify("queued for transcription")
+        self.notify("Queued")
         self.load()
 
     def action_pavucontrol(self) -> None:

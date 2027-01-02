@@ -23,6 +23,10 @@ No dated `.bak` copies are needed any more: git is the history (old `.bak` files
 Claude tabs run inside the dashboard process. Never run `today-launch --restart` or kill the dashboard:
 ask the owner to restart it. `today --fetch-news` and `today --weekly-review` start paid Claude runs: ask first.
 
+## Notifications
+Desktop notifications go through `today_notify.py` only, never a bare `notify-send`. Keep them and the in-app
+`self.notify` toasts to a few words: title = what happened, body = one useful fact or nothing.
+
 ## Crash reports
 When the dashboard crashes, `today_crash.py` writes `~/.local/share/today/crashes/<time>.md` and `today_fixer.py` (a
 planner and an executor agent) tries to fix it. `python3 today_crash.py` lists the reports. When the owner asks about

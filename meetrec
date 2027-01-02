@@ -62,6 +62,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import wl_toplevels  # noqa: E402  (window capture ids; stdlib)
 import audio_settings  # noqa: E402  (listen_ignore; stdlib)
+import today_notify  # noqa: E402
 
 TRANSCRIBER = HERE / "meetrec_transcribe.py"
 LISTEND = HERE / "meetrec_listend.py"   # listener-mode session: player timeline, frames, transcripts at pauses
@@ -89,9 +90,8 @@ def _run(*cmd: str, timeout: float = 10) -> str:
 
 
 def notify(title: str, body: str = "", urgency: str = "normal") -> None:
-    if shutil.which("notify-send"):
-        subprocess.run(["notify-send", "-a", "meetrec", "-u", urgency, title, body],
-                       capture_output=True, check=False)
+    """One card that moves along: recording → stopped → ready. Failures get their own and stay."""
+    today_notify.send(title, body, app="Recorder", urgency=urgency, tag="" if urgency == "critical" else "recorder")
 
 
 def meta_path(audio: Path) -> Path:
@@ -717,7 +717,7 @@ def status() -> dict:
         return {"recording": False}
     if not _alive(st["pid"], st["file"]):   # ffmpeg died (device vanished): close it properly
         meta = _finish(st, crashed=True)
-        notify("Recording stopped by itself", meta.get("note_err", ""), "critical")
+        notify("Recording died", meta.get("note_err", ""), "critical")
         return {"recording": False}
     return {"recording": True, "mode": st["mode"], "file": st["file"], "elapsed": time.time() - st["start"],
             "mic_desc": st.get("mic_desc"), "speaker_desc": st.get("speaker_desc"),
@@ -731,12 +731,12 @@ def toggle(practice: bool = False) -> str:
         m = stop()
         msg = f"Stopped ({fmt_dur(m.get('duration', 0))}). " + \
             ("Transcribing in the background." if m["status"] == "queued" else "Too short, not transcribed.")
-        notify("● Recording stopped", msg)
+        notify("Recording stopped" if m["status"] == "queued" else "Too short, not kept",
+               f"{fmt_dur(m.get('duration', 0))} · transcribing" if m["status"] == "queued" else "")
         return msg
     m = start(practice)
     what = "Practice" if practice else "Meeting"
-    notify(f"● {what} recording started", f"Mic: {m['mic_desc']}" +
-           (f"\nSpeaker: {m['speaker_desc']}" if m["speaker_desc"] else ""))
+    notify(f"{what} recording", m["mic_desc"])
     return f"recording {m['mode']} → {m['file']}"
 
 
@@ -744,17 +744,17 @@ def dictate() -> str:
     """SUPER+Z: start / stop a dictation. Never stops a meeting or practice recording."""
     st = status()
     if st["recording"] and st["mode"] != "dictate":
-        notify("Dictation not started", f"A {st['mode']} recording is running ({fmt_dur(st['elapsed'])}).", "critical")
+        notify("Can't dictate", f"A {st['mode']} recording is running")
         return f"busy: {st['mode']} recording"
     if st["recording"]:
         m = stop()
         if m["status"] not in ("queued", "transcribing"):
-            notify("● Dictation stopped", "Too short, nothing to transcribe.")
+            notify("Too short", "Nothing to transcribe")
             return "too short"
-        notify("● Dictation stopped", f"{fmt_dur(m.get('duration', 0))} · transcribing… (/transcript in Claude Code)")
+        notify("Transcribing…", fmt_dur(m.get("duration", 0)))
         return f"stopped → {m['file']}"
     m = start(dictate=True)
-    notify("● Dictating…", f"Mic: {m['mic_desc']}\nSUPER+Z again to stop")
+    notify("Dictating…", m["mic_desc"])
     return f"dictating → {m['file']}"
 
 
@@ -786,14 +786,13 @@ def listen(player: str | None = None, window: str | None = None) -> str:
         raise RuntimeError(f"a {st['mode']} recording is running ({fmt_dur(st['elapsed'])})")
     if st["recording"]:
         m = stop()
-        notify("👂 Listener stopped", f"{fmt_dur(m.get('duration', 0))} · finishing the transcript…")
+        notify("Listener stopped", f"{fmt_dur(m.get('duration', 0))} · transcribing")
         return f"stopped → {m['file']}"
     src = pick_source(player, window)
     m = start(listen=src)
-    quiet_music(src)
+    paused = quiet_music(src)
     what = src.get("title") or (src["window"]["title"] if src.get("window") else "speaker")
-    notify("👂 Listening", f"{what}\n" + (f"player {src['player']}" if src.get("player") else "no player: text dedup") +
-           (" · frames every 30 s" if src.get("window") else " · no frames"))
+    notify("Listening", ("Spotify paused · " if paused else "") + what)
     return f"listening → {m['file']}"
 
 
@@ -808,7 +807,6 @@ def quiet_music(src: dict) -> bool:
     st = player_state("spotify")
     if st and st["status"] == "Playing":
         _run("playerctl", "-p", "spotify", "pause")
-        notify("Spotify paused", "listener mode records everything the speaker plays", "low")
         return True
     return False
 
@@ -819,7 +817,7 @@ def flag() -> str:
         return "not listening"
     with LISTEN_FLAGS.open("a") as f:
         f.write(f"{time.time()}\n")
-    notify("⚑ Flagged", "the last 15 s are marked in the transcript", "low")
+    notify("Flagged", "Last 15 s", "low")
     return "flagged"
 
 
@@ -988,7 +986,7 @@ def main(argv: list[str]) -> int:
     except (RuntimeError, IndexError) as e:
         print(f"meetrec: {e}", file=sys.stderr)
         if cmd in ("toggle", "dictate", "listen", "flag"):
-            notify("meetrec failed", str(e), "critical")
+            notify("Recorder failed", str(e), "critical")
         return 1
     return 0
 

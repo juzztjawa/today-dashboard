@@ -469,16 +469,16 @@ class DrillView(Vertical):
         try:
             if st["recording"]:
                 if st["mode"] != "practice":
-                    self.notify("A meeting is recording: stop it in the Audio tab first.", severity="warning")
+                    self.notify("Stop the meeting recording first", severity="warning")
                     return
                 m = mr.stop()
-                self.notify("Stopped. Transcribing, then Claude grades it." if m["status"] == "queued"
-                            else "Too short to keep.", timeout=4)
+                self.notify("Transcribing, then grading" if m["status"] == "queued"
+                            else "Too short", timeout=4)
             else:
                 self._stop_voice()
                 mr.start(drill=self.card)
                 self.sel_file = None   # show the new attempt
-                self.notify("● Answer now. p = stop", timeout=3)
+                self.notify("● Answer · p = stop", timeout=3)
         except RuntimeError as e:
             self.notify(str(e), severity="error")
         self._sig = None
@@ -508,7 +508,7 @@ class DrillView(Vertical):
     def _last(self) -> dict | None:
         r = self._selected()
         if not r or not r.get("note"):
-            self.notify("No transcribed attempt of this card yet.", severity="warning")
+            self.notify("No attempt yet", severity="warning")
             return None
         return r
 
@@ -516,7 +516,7 @@ class DrillView(Vertical):
         r = self._last()
         if r and r.get("grade_status") not in ("queued", "grading"):
             mr.main(["grade", r["file"]])
-            self.notify("Claude is grading it again…", timeout=3)
+            self.notify("Regrading…", timeout=3)
             self._sig = None
             self.load()
 

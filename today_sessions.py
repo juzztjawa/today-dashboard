@@ -508,7 +508,7 @@ class SessionsView(Vertical):
         if r["running"]:
             w = locate(r.get("pid"), self._terms(), hypr_clients())   # fresh: it may have moved
             if w is None:
-                self.notify("It is running, but its window was not found.", severity="warning")
+                self.notify("Running, but no window found", severity="warning")
                 return
             self.where[r["sessionId"]] = w
             if "tab" in w and hasattr(self.app, "goto_term"):
@@ -570,7 +570,7 @@ class SessionsView(Vertical):
         _, restore, _, _ = self._sections(list(self.rows.values()))
         restore = [r for r in restore if r.get("reason") != "exit"]   # not the ones closed again
         if not restore:
-            self.notify("Nothing from the last shutdown left to resume.")
+            self.notify("Nothing to resume")
             return
         if time.time() - self._confirm_all > 4:
             self._confirm_all = time.time()
@@ -601,7 +601,7 @@ class SessionsView(Vertical):
             if name is None:
                 return
             save_name(sid, name)
-            self.notify(f"Named: {name}" if name else "Name dropped.")
+            self.notify(f"Named: {name}" if name else "Name dropped")
             self.action_refresh()
             self.preview(r)      # redraw the preview header too
 
@@ -613,6 +613,6 @@ class SessionsView(Vertical):
             return
         if shutil.which("wl-copy"):
             subprocess.run(["wl-copy"], input=r["resume"], text=True, check=False)
-            self.notify("Resume command copied.")
+            self.notify("Command copied")
         else:
             self.notify(r["resume"])

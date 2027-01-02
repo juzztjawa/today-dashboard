@@ -18,7 +18,6 @@ MAX_PER_DAY in total. TODAY_NO_AUTOFIX=1 turns it all off. Test: TODAY_CRASH_DIR
 from __future__ import annotations
 
 import fcntl
-import html
 import os
 import re
 import shutil
@@ -28,6 +27,8 @@ import time
 import traceback
 from datetime import datetime
 from pathlib import Path
+
+import today_notify
 
 REPO = Path(__file__).resolve().parent
 DIR = Path(os.environ.get("TODAY_CRASH_DIR") or Path.home() / ".local/share/today/crashes")
@@ -102,15 +103,13 @@ def badge() -> tuple[str, str]:
 # ---- notifications
 def notify(head: str, body: str, report: Path | None = None, stay: bool = False) -> None:
     """With a report: an "Ask Claude" button that opens an interactive Claude on it. stay = until dismissed."""
-    base = ["notify-send", "-a", "Today", "-u", "critical" if stay else "normal"] + ([] if stay else ["-t", "20000"])
-    text = [head, html.escape(body, quote=False)]
+    cmd = today_notify.argv(head, body, urgency="critical" if stay else "normal", tag="crash",
+                            ms=None if stay else 15000 if report else 8000,
+                            actions={"ask": "Ask Claude"} if report else None)
     if report:
         sh = ('r=$1 p=$2; shift 2; a=$("$@"); [ "$a" = ask ] && exec alacritty --class today-fix-review '
               '--title "Claude · crash report" --working-directory "$r" -e claude "$p"')
-        cmd = ["sh", "-c", sh, "today-crash", str(REPO), REVIEW.format(report=report), *base, "-w", "-A",
-               "ask=Ask Claude", *text]
-    else:
-        cmd = base + text
+        cmd = ["sh", "-c", sh, "today-crash", str(REPO), REVIEW.format(report=report), *cmd]
     try:
         subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
@@ -123,10 +122,10 @@ def announce(report: Path) -> None:
     meta, text = read(report)
     m = re.search(r"^## Needs you\n(.*?)(?=^## )", text, re.S | re.M)
     if status(meta) == "applied":
-        notify("Dashboard fix applied", f"{meta.get('error')}. Restart the dashboard and check it.", report)
+        notify("Crash fixed", "Restart the dashboard to load it", report)
     else:
         ask = " ".join((m[1] if m else "See the report.").split())
-        notify("Dashboard crash: needs you", ask[:300], report, stay=True)
+        notify("Crash fix needs you", ask, report, stay=True)
 
 
 # ---- starting the fixer
@@ -179,7 +178,7 @@ def handle(exc: BaseException, where: str, handled: bool = False) -> str:
             why = _decide(sig, past, now)
             if why:
                 if not handled:   # a handled one repeats every few seconds: stay quiet
-                    notify("Dashboard crashed", f"{error}\nNo new fix started: {why}.")
+                    notify("Dashboard crashed", why[:1].upper() + why[1:])
                 return why
             meta = {"status": "running", "error": error, "when": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
                     "where": where, "signature": sig, "at": int(now)}
@@ -199,7 +198,7 @@ def handle(exc: BaseException, where: str, handled: bool = False) -> str:
                 announce(report)
                 return f"could not start: {e}"
         notify("Dashboard error" if handled else "Dashboard crashed",
-               f"{error}\nA planner and a fixer agent are on it" + (" (the last fix didn't hold)." if "previous" in meta else "."))
+               f"Fixing it · {error}" if "previous" not in meta else f"The last fix didn't hold, trying again · {error}")
         return ""
     except Exception as e:   # the crash handler must never add a second crash
         return f"crash handler failed: {e}"

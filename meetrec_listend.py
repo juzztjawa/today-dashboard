@@ -740,8 +740,7 @@ def run_live(flac: Path) -> int:
     reps, words = len(s.replay_ranges()), sum(len(x["text"].split()) for x in s.segs)
     log(f"done: {words} words, {len(s.frames)} frames, {reps} replayed, {len(s.flags)} flagged, "
         f"ready {time.time() - t_end:.1f} s after stop")
-    mt.notify("✓ Listening transcript ready", f"{s.note.name}\n{words} words · {reps} replayed · {len(s.flags)} flagged"
-              f" · {len(s.frames)} frames\nAsk about it: F4 → Claude tab")
+    mt.notify("Transcript ready", f"{words} words" + (f" · {len(s.flags)} flagged" if s.flags else ""))
     return 0
 
 
@@ -786,9 +785,9 @@ def run_oneshot(flac: Path) -> int:
         meta.pop("progress", None)
         mt.save_meta(flac, meta)
         traceback.print_exc()
-        mt.notify("Listening transcript failed", meta["error"], "critical")
+        mt.notify("Transcript failed", meta["error"], "critical")
         return 1
-    mt.notify("✓ Listening transcript ready", Path(s.note).name)
+    mt.notify("Transcript ready", "Listening session")
     print(s.note)
     return 0
 
@@ -805,7 +804,7 @@ def main() -> int:
         if meta.get("status") != "done":
             meta.update(status="error", error=f"listener session: {type(e).__name__}: {e}")
             mt.save_meta(flac, meta)
-        mt.notify("Listener mode failed", str(e), "critical")
+        mt.notify("Listener failed", str(e), "critical")
         return 1
 
 
