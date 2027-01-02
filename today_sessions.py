@@ -36,6 +36,8 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
+import today_crash
+
 CC_PATH = Path.home() / ".local/bin/cc-sessions"
 SHOW_LAST = 120          # chat entries rendered per session (older ones are summarised in one line)
 # Sessions that ran in an editor's terminal reopen there (extension: vscode-resume/, picks these files up)
@@ -239,6 +241,7 @@ class SessionsView(Vertical):
         self.show_all = False
         self._confirm_all = 0.0                 # time of the first R press
         self.where: dict[str, dict] = {}        # sessionId -> locate() result, running sessions only
+        self.also: dict[str, list[str]] = {}    # sessionId -> workspaces of its other windows
 
     def compose(self):
         with Horizontal(id="sess-top"):
@@ -283,6 +286,8 @@ class SessionsView(Vertical):
             shut = cc.last_shutdown()
         except Exception as e:   # a bad transcript must not kill the dashboard
             self.app.call_from_thread(self.notify, f"cc-sessions failed: {e}", severity="error")
+            if not self.app.is_headless:
+                today_crash.handle(e, "sessions mode: loading the list", handled=True)
             return
         clients = hypr_clients() if any(r["running"] for r in rows) else []
         self.app.call_from_thread(self._apply, taken, rows, shut, clients)
@@ -322,6 +327,10 @@ class SessionsView(Vertical):
         terms = self._terms()
         self.where = {r["sessionId"]: w for r in rows if r["running"]
                       and (w := locate(r.get("pid"), terms, clients or [])) is not None}
+        # The same session open in a second window: shown on its row, two Claudes on one transcript clash.
+        self.also = {r["sessionId"]: [w["ws"] if w and "ws" in w else "?" for w in
+                                      (locate(p, terms, clients or []) for p in r["alsoPids"])]
+                     for r in rows if r["running"] and r.get("alsoPids")}
         ol = self.query_one("#sess-list", SessionList)
         keep = ol.highlighted_option.id if ol.highlighted_option is not None else None
         running, restore, earlier, hidden = self._sections(rows)
@@ -408,6 +417,8 @@ class SessionsView(Vertical):
         place = self._place(r["sessionId"]) if r["running"] else ""
         if place:
             t.append(f"  {place}", style="bold #e0af68" if place.startswith("here") else "bold #7dcfff")
+        if r["running"] and self.also.get(r["sessionId"]):
+            t.append(f" · also open on ws {', '.join(self.also[r['sessionId']])}", style="bold #f7768e")
         return t
 
     def _status(self, run: int, restore: int, earlier: int) -> None:

@@ -45,6 +45,8 @@ def alive(entry):
 
 
 def live_sessions():
+    """Running sessions, one entry per session id. The same session can be open in two windows (resumed
+    twice): the one used last wins, the others' pids go in "alsoPids"."""
     out = []
     for f in REG.glob("*.json"):
         try:
@@ -55,7 +57,13 @@ def live_sessions():
             e["host"] = host_of(e.get("pid"))
             e["dash"] = in_dashboard(e.get("pid"))
             out.append(e)
-    return out
+    out.sort(key=lambda e: (e.get("promptedAt") or 0, e.get("startedAt") or 0), reverse=True)
+    one = {}
+    for e in out:
+        first = one.setdefault(e["sessionId"], e)
+        if first is not e:
+            first.setdefault("alsoPids", []).append(e.get("pid"))
+    return list(one.values())
 
 
 DASH_FILES = Path.home() / ".local/share/today"   # claude-*-session: the dashboard tabs' session ids
@@ -188,7 +196,7 @@ def describe(cwd, sid, keep=True):
 
 
 def slim(e):
-    return {k: e.get(k) for k in ("sessionId", "cwd", "name", "startedAt", "status", "entrypoint", "pid", "host", "ws", "dash")}
+    return {k: e.get(k) for k in ("sessionId", "cwd", "name", "startedAt", "status", "entrypoint", "pid", "host", "ws", "dash", "alsoPids")}
 
 
 def workspaces(live):
@@ -350,10 +358,13 @@ def view():
     live_ids = {e["sessionId"] for e in live_sessions()}
     sessions = snap["sessions"] + load(CLOSED, [])
     summ = summaries(sessions)
-    rows = []
+    rows, seen = [], set()
     for s in sessions:
         if s["sessionId"] not in summ:
             continue  # transcript gone
+        if s["sessionId"] in seen:
+            continue  # closed between the two reads (or an old snapshot with a session open twice)
+        seen.add(s["sessionId"])
         d, title = summ[s["sessionId"]]
         if not d["turns"]:
             continue  # empty sessions (opened, never used) are noise
