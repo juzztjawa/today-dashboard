@@ -10,8 +10,9 @@ State (~/.local/share/cc-sessions):
   Each session also keeps "ws": the Hyprland workspace of the window it ran in (read every snapshot),
   so resuming after a shutdown can reopen it on that workspace.
   shutdown.json   the sessions open when the machine last went down. Written on the first run of a
-                  new boot, and only if that set is non-empty, so a boot with no Claude sessions
-                  never replaces it.
+                  new boot, and only if that set holds a session you opened yourself: the dashboard's
+                  own Claude tabs (marked "dash", they start by themselves) don't count and aren't
+                  kept in it, so a boot where you opened nothing never replaces the last real set.
   cc-sessions serve      local web UI on http://127.0.0.1:8765
 """
 import fcntl, json, os, re, subprocess, sys, time, html
@@ -52,8 +53,34 @@ def live_sessions():
             continue
         if alive(e):
             e["host"] = host_of(e.get("pid"))
+            e["dash"] = in_dashboard(e.get("pid"))
             out.append(e)
     return out
+
+
+DASH_FILES = Path.home() / ".local/share/today"   # claude-*-session: the dashboard tabs' session ids
+
+
+def in_dashboard(pid):
+    """True when the session is one of the Today dashboard's own Claude tabs: its parent process is
+    the dashboard (`today` / today.py). Windows the dashboard opens (resume) have alacritty as parent."""
+    try:
+        ppid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        argv = Path(f"/proc/{ppid}/cmdline").read_bytes().split(b"\0")
+    except (OSError, TypeError, ValueError, IndexError):
+        return False
+    return any(Path(a.decode("utf-8", "ignore")).name in ("today", "today.py") for a in argv[:2])
+
+
+def dash_tab(s):
+    """A dashboard tab session: flagged at snapshot time, or (older records) the id a tab last used."""
+    if s.get("dash"):
+        return True
+    try:
+        ids = {f.read_text().strip() for f in DASH_FILES.glob("claude-*-session")}
+    except OSError:
+        return False
+    return s.get("sessionId") in ids
 
 
 def host_of(pid):
@@ -161,7 +188,7 @@ def describe(cwd, sid, keep=True):
 
 
 def slim(e):
-    return {k: e.get(k) for k in ("sessionId", "cwd", "name", "startedAt", "status", "entrypoint", "pid", "host", "ws")}
+    return {k: e.get(k) for k in ("sessionId", "cwd", "name", "startedAt", "status", "entrypoint", "pid", "host", "ws", "dash")}
 
 
 def workspaces(live):
@@ -252,7 +279,11 @@ def _snapshot():
         for s in late:
             s["reason"] = "shutdown"
         down = [slim(s) for s in prev_sessions] + [slim(s) for s in late]
-        if down:   # a boot without Claude sessions never replaces the last real shutdown set
+        # Only a boot where you opened a session yourself replaces the last shutdown set: the
+        # dashboard's tabs start by themselves, so a boot with only those keeps the one before.
+        # Tabs are left out of the set too: they reopen by themselves (R R would open them twice).
+        down = [s for s in down if not dash_tab(s)]
+        if down:
             write(SHUTDOWN, {"at": prev_at, "bootId": prev_boot or "", "sessions": down})
     for s in prev_sessions:
         if s["sessionId"] not in live_ids:
