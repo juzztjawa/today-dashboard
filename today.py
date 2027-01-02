@@ -2978,6 +2978,14 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
     class TodayApp(App):
         TITLE = "Today"
         ENABLE_COMMAND_PALETTE = False   # frees Ctrl+P for Claude
+
+        def _handle_exception(self, error: Exception) -> None:
+            """Textual calls this for every exception that is about to close the app."""
+            if self._exception is None and not self.is_headless:   # the first one; not in pilot tests
+                import today_crash
+                today_crash.handle(error, f"running dashboard (window: {self.side or 'main'})")
+            super()._handle_exception(error)
+
         CSS = """
         Screen { background: $background; }
         #topbar { height: 1; background: $boost; }
@@ -4583,8 +4591,19 @@ If a change needs a restart, tell him to run `today-launch --restart`; this tab 
         fk, name, _ = TodayApp.SIDE_MODES[side]
         TodayApp.side, TodayApp.window_label = side, f"{name} window (Alt+Shift+{fk})"
         TodayApp.TITLE = f"Today · {name}"
-    TodayApp().run()
-    return 0
+    app = TodayApp()
+    app.run()
+    return app.return_code or 0
+
+
+def run_tui(side: str | None = None) -> int:
+    """tui(), with a crash before or outside the running app (a broken mode file, say) reported too."""
+    try:
+        return tui(side) if side else tui()
+    except Exception as e:
+        import today_crash
+        today_crash.handle(e, f"starting the dashboard (window: {side or 'main'})")
+        raise
 
 
 def main(argv: list[str]) -> int:
@@ -4624,8 +4643,8 @@ def main(argv: list[str]) -> int:
         if side not in ("career", "fit", "sess", "aud", "fin"):
             print("--window needs one of: career fit sess aud fin", file=sys.stderr)
             return 2
-        return tui(side)
-    return tui()
+        return run_tui(side)
+    return run_tui()
 
 
 if __name__ == "__main__":

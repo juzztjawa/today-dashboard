@@ -31,6 +31,8 @@ from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
+import today_crash
+
 HERE = Path(__file__).resolve().parent
 VAULT = Path.home() / "Documents/Obsidian Vault"
 PRACTICE_LOG = VAULT / "Personal/Speech/practice-scores.jsonl"
@@ -279,6 +281,8 @@ class AudioView(Vertical):
             recs = mr.recordings(40)
         except Exception as e:
             self.app.call_from_thread(self.notify, f"audio: {e}", severity="error")
+            if not self.app.is_headless:
+                today_crash.handle(e, "audio mode: loading devices and recordings", handled=True)
             return
         self.app.call_from_thread(self._apply, dev, bts, recs)
 
@@ -636,6 +640,8 @@ class AudioView(Vertical):
             srcs = mr.sources()
         except Exception as e:
             self.app.call_from_thread(self.notify, f"sources: {e}", severity="error")
+            if not self.app.is_headless:
+                today_crash.handle(e, "audio mode: listing sources", handled=True)
             return
         self.app.call_from_thread(self.app.push_screen, SourcePicker(srcs), self._start_listen)
 
